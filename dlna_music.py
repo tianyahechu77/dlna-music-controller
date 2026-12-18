@@ -242,10 +242,53 @@ def resolve_input(text):
     m = re.search(r"https?://\S+?\.(mp3|m4a|aac|flac|ogg|wav)(?:\?\S*)?\b", t, re.I)
     if m:
         return ("audio", m.group(0))
+    if "douyin.com" in t or "iesdouyin.com" in t:              # 抖音：走分享页解析，无需登录
+        return ("dy", t.strip())
     m = re.search(r"https?://[^\s，。、）)]+", t)          # 其余站点统一交给 yt-dlp
     if m:
         return ("site", m.group(0))
     return (None, None)
+
+
+def dy_id(u):
+    """抖音链接 -> 视频 id（支持 v.douyin.com 短链，需要一次跳转）"""
+    m = re.search(r"(?:douyin\.com/(?:video|note|share/video)/)(\d{6,})", u)
+    if m:
+        return m.group(1)
+    if "v.douyin.com" in u or "iesdouyin.com/share" in u:
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": UA_MOBILE}),
+                                        timeout=25)
+            final = r.geturl() or ""
+        except Exception:
+            final = u
+        m = re.search(r"/video/(\d{6,})", final) or re.search(r"(\d{16,})", final)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def dy_info(vid, want_url=True):
+    """抖音分享页 -> (标题, 秒, 无水印 mp4 直链)。不需要登录、不需要 cookie。"""
+    u = "https://www.iesdouyin.com/share/video/%s/" % vid
+    b = urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": UA_MOBILE}),
+                               timeout=25).read().decode("utf-8", "ignore")
+    m = re.search(r"_ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", b, re.S)
+    if not m:
+        raise RuntimeError("抖音分享页没解析到数据（可能是图文或已删除）")
+    d = json.loads(m.group(1))
+    page = (d.get("loaderData") or {}).get("video_(id)/page") or {}
+    res = page.get("videoInfoRes") or {}
+    lst = res.get("item_list") or []
+    if not lst:
+        raise RuntimeError("抖音没返回视频信息（需登录/私密/图文）")
+    it = lst[0]
+    v = it.get("video") or {}
+    pa = (v.get("play_addr") or {}).get("url_list") or []
+    mp4 = (pa[0].replace("playwm", "play") if pa else "")
+    if want_url and not mp4:
+        raise RuntimeError("抖音没给播放地址")
+    return (it.get("desc") or "抖音视频")[:60], int((v.get("duration") or 0) / 1000), mp4
 
 
 def ne_song(sid):
@@ -305,6 +348,8 @@ def stream_candidates(item):
     """返回 [(url, kind, bw)]，按优先级：高码率mp4(已验证容器) → dash音频 → 标准mp4 → html5"""
     if item.get("src") == "url":
         return [(item.get("url"), "url", 0)]
+    if item.get("src") == "dy":
+        return [(dy_info(item.get("vid") or "")[2], "video", 0)]
     if item.get("src") == "site":                     # 通用站点：交给 yt-dlp 取音频直链
         return [(ytdlp_url(item.get("url")), "url", 0)]
     bv, cid = item["bvid"], item["cid"]
@@ -959,12 +1004,40 @@ class Engine(threading.Thread):
         ENG["paused"] = True
 
     def do_resume(self):
-        try:
-            soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-        except Exception as e:
-            ENG["msg"] = "继续失败：%s" % e
-            return
-        self.started_at = time.time() - hms2s(ENG["cur_pos"])
+        pos = ENG.get("cur_pos") or "00:00:00"
+        ok = False
+        for attempt in (1, 2):
+            try:
+                soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            except Exception as e:
+                ENG["msg"] = "继续失败：%s" % e
+                return
+            time.sleep(0.5)
+            try:
+                st = get_state_remote()
+            except Exception:
+                st = ""
+            if st == "PLAYING":
+                ok = True
+                break
+            # 小爱偶发「Play 不理」：先把位置 Seek 回去再 Play
+            if attempt == 1:
+                try:
+                    soap("Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit>"
+                                 "<Target>%s</Target>" % pos)
+                    time.sleep(0.3)
+                except Exception:
+                    pass
+        if not ok:                       # 两次都不动 -> 重新推流同一个条目
+            if 0 <= ENG["index"] < len(ENG["queue"]):
+                try:
+                    play_item(dict(ENG["queue"][ENG["index"]]))
+                    ENG["msg"] = "已重新推送当前曲目"
+                    ok = True
+                except Exception as e:
+                    ENG["msg"] = "继续失败：%s" % e
+                    return
+        self.started_at = time.time() - hms2s(pos)
         ENG["playing"] = True
         ENG["paused"] = False
 
@@ -1111,7 +1184,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "queue": q, "favs": fv, "qtrash": qt, "ftrash": ft,
             "index": idx, "mode": ENG["mode"],
             "playing": ENG["playing"], "paused": ENG["paused"],
-            "pos": ENG["cur_pos"], "dur": fmt(ENG["cur_dur"]) if ENG["cur_dur"] else "0:00",
+            "pos": ENG["cur_pos"], "pos_sec": hms2s(ENG["cur_pos"]), "pos_ts": time.time(),
+            "dur": fmt(ENG["cur_dur"]) if ENG["cur_dur"] else "0:00",
             "msg": ENG["msg"], "device": DEV["name"] or ENG["device"],
             "host": local_ip(), "cur": cur,
             "devip": DEV.get("ip") or "",
@@ -1399,6 +1473,24 @@ def add_from_text(text, target="queue"):
     kind, val = resolve_input(text)
     if not kind:
         return {"ok": False, "error": "没识别出链接（支持 B站 / 网易云单曲·歌单 / 音频直链 / 其他站点走 yt-dlp）"}
+    if kind == "dy":
+        try:
+            vid = dy_id(val)
+            if not vid:
+                return {"ok": False, "error": "没从链接里认出抖音视频 id"}
+            title, dur, mp4 = dy_info(vid)
+        except Exception as e:
+            return {"ok": False, "error": "抖音解析失败：%s" % e}
+        with LOCK:
+            bucket = ENG["favs"] if target == "favs" else ENG["queue"]
+            base = int(time.time() * 1000) % 900000000
+            bucket.append({"id": base + len(bucket), "src": "dy", "vid": vid, "url": mp4,
+                           "bvid": "", "cid": 0, "title": title, "dur": dur})
+            if target != "favs" and ENG["index"] < 0:
+                ENG["index"] = 0
+            total = len(bucket)
+        save()
+        return {"ok": True, "added": 1, "total": total, "video": title, "target": target}
     if kind == "site":
         try:
             title, dur = ytdlp_meta(val)
@@ -1664,6 +1756,30 @@ header .sub .d2{display:block;font-size:10.5px;color:#a89c86;margin-top:1px;
  box-shadow:0 1px 3px rgba(0,0,0,.4)}
 input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5px}
 /* ---- v7 end ---- */
+/* ---- v8 歌词设置面板 ---- */
+#pop{display:none;position:fixed;z-index:60;min-width:186px;background:#fffdf8;
+ border:1px solid #e4d9c4;border-radius:12px;box-shadow:0 10px 26px rgba(90,70,40,.18);
+ padding:8px;font-size:12px}
+#pop.on{display:block}
+.popt{font-size:11px;color:#a89c86;margin:2px 4px 6px}
+.popi{display:block;width:100%;text-align:left;font-family:inherit;font-size:12.5px;
+ padding:7px 9px;border:0;background:transparent;color:#4a4034;border-radius:8px;cursor:pointer}
+.popi:hover{background:#f4ecdc}
+.popi.on{background:#8c1f28;color:#fff6ea}
+.popr{display:flex;align-items:center;gap:7px;padding:5px 4px}
+.popr span{font-size:11.5px;color:#8a7c66;min-width:26px}
+.popr b{font-size:11.5px;color:#8a7c66;min-width:16px;text-align:right}
+.popr input[type=range]{flex:1;height:14px}
+.popb{font-family:inherit;font-size:11.5px;padding:3px 8px;border-radius:7px;
+ border:1px solid #e2d7c2;background:#fffdf7;color:#7d7160}
+.popb.on{background:#8c1f28;color:#fff6ea;border-color:#8c1f28}
+.swatch{display:inline-block;width:16px;height:16px;border-radius:50%;cursor:pointer;
+ border:1px solid #cfc3ab;box-sizing:border-box}
+.swatch.on{outline:2px solid #8c1f28;outline-offset:1px}
+.lyr{position:relative}
+.lyrline{font-size:var(--ls,15px);font-weight:var(--lw,400)}
+.lyrline.on{font-size:calc(var(--ls,15px) + 1px)}
+/* ---- v8 end ---- */
 </style></head><body>
 <header>
  <h1>DLNA 音乐中控</h1>
@@ -1700,18 +1816,17 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
     <h2 id="lyrh" onclick="lyrToggle()"><i id="lyrcaret">▾</i>歌词</h2>
     <span class="lyrsrc">
       <button id="lyrmode" onclick="lyrMode()" title="歌词滚动：自动跟随 / 手动">自动</button>
-      <b>源</b>
-      <button data-s="auto" class="on" onclick="lyrSrc('auto')">自动</button>
-      <button data-s="netease" onclick="lyrSrc('netease')">网易云</button>
-      <button data-s="lrclib" onclick="lyrSrc('lrclib')">lrclib</button>
+      <button id="lyrsrcbtn" onclick="lyrMenu(event)">源</button>
+      <button id="lyrsetbtn" onclick="lyrSet(event)">设置</button>
     </span>
   </div>
   <div class="lyr" id="lyr"><div class="lyrline">播放后自动加载歌词</div></div>
 </div>
+<div class="pop" id="pop"></div>
 
 <div class="card">
-  <h2>添加 B站 音乐（多P合集会一次全加）</h2>
-  <input type="text" id="inp" placeholder="粘贴 B站 链接 / BV号 / 分享文本">
+  <h2>添加音乐（B站 / 抖音 / 网易云 / 直链）</h2>
+  <input type="text" id="inp" placeholder="粘贴 B站 / 抖音 / 网易云 链接或分享文本">
   <div class="row">
     <button class="btn" style="flex:1" onclick="add('queue')">加入待播放</button>
     <button class="btn ghost" style="flex:1" onclick="add('favs')">加入收藏</button>
@@ -2012,9 +2127,58 @@ function lyrToggle(){
   const c=document.getElementById('lyrcaret');
   if(c)c.textContent=LYRBOX_HIDE?'▸':'▾';
 }
-let LYRSRC='auto';
+let LYRSRC='auto', LYRSTYLE={size:15,weight:400,color:'#4a4034'};
+try{const o=JSON.parse(localStorage.getItem('lyrstyle')||'{}');LYRSTYLE=Object.assign(LYRSTYLE,o)}catch(e){}
+function applyLyrStyle(){
+  const b=document.getElementById('lyr');
+  if(!b)return;
+  b.style.setProperty('--ls',LYRSTYLE.size+'px');
+  b.style.setProperty('--lw',String(LYRSTYLE.weight));
+  b.style.setProperty('--lc',LYRSTYLE.color);
+}
+function saveLyrStyle(){try{localStorage.setItem('lyrstyle',JSON.stringify(LYRSTYLE))}catch(e){};applyLyrStyle()}
+let POPARM=false;
+function popOpen(ev,html){
+  ev=ev||window.event;
+  const p=document.getElementById('pop');
+  p.innerHTML=html;p.classList.add('on');
+  const r=(ev.currentTarget||ev.target).getBoundingClientRect();
+  p.style.top=(r.bottom+6)+'px';
+  p.style.right=Math.max(8,window.innerWidth-r.right)+'px';
+  setTimeout(()=>document.addEventListener('pointerdown',popAway),0);
+}
+function popClose(){const p=document.getElementById('pop');p.classList.remove('on');
+  document.removeEventListener('pointerdown',popAway)}
+function popAway(e){
+  const p=document.getElementById('pop');
+  if(p.contains(e.target))return;
+  if(e.target.id==='lyrsrcbtn'||e.target.id==='lyrsetbtn')return;
+  popClose();
+}
+function lyrMenu(ev){
+  const rows=[['auto','自动（先 lrclib 再网易云）'],['netease','网易云'],['lrclib','lrclib']];
+  popOpen(ev,'<div class="popt">歌词源</div>'+rows.map(r=>
+    '<button class="popi'+(LYRSRC===r[0]?' on':'')+'" onclick="lyrSrc(\''+r[0]+'\')">'+r[1]+'</button>').join(''));
+}
+function lyrSet(ev){
+  const cols=[['#4a4034','墨'],['#8c1f28','绛'],['#1f5c3d','苍'],['#2b4a72','靛'],['#ffffff','雪']];
+  popOpen(ev,'<div class="popt">歌词显示</div>'
+   +'<div class="popr"><span>字号</span><input type="range" id="lsize" min="11" max="24" step="1" value="'+LYRSTYLE.size+'"><b id="lsizev">'+LYRSTYLE.size+'</b></div>'
+   +'<div class="popr"><span>粗细</span>'
+     +[[400,'细'],[600,'中'],[700,'粗']].map(w=>'<button class="popb'+(LYRSTYLE.weight===w[0]?' on':'')+'" data-w="'+w[0]+'">'+w[1]+'</button>').join('')+'</div>'
+   +'<div class="popr"><span>颜色</span>'+cols.map(c=>'<i class="swatch'+(LYRSTYLE.color===c[0]?' on':'')+'" data-c="'+c[0]+'" style="background:'+c[0]+'" title="'+c[1]+'"></i>').join('')+'</div>');
+  const s=document.getElementById('lsize');
+  s.oninput=()=>{LYRSTYLE.size=parseInt(s.value,10);document.getElementById('lsizev').textContent=s.value;applyLyrStyle()};
+  s.onchange=saveLyrStyle;
+  document.querySelectorAll('#pop .popb').forEach(b=>b.onclick=()=>{
+    LYRSTYLE.weight=parseInt(b.dataset.w,10);saveLyrStyle();
+    document.querySelectorAll('#pop .popb').forEach(x=>x.classList.toggle('on',x===b));});
+  document.querySelectorAll('#pop .swatch').forEach(i=>i.onclick=()=>{
+    LYRSTYLE.color=i.dataset.c;saveLyrStyle();
+    document.querySelectorAll('#pop .swatch').forEach(x=>x.classList.toggle('on',x===i));});
+}
 function lyrSrc(s){
-  LYRSRC=s; LYKEY='';
+  LYRSRC=s; LYKEY='';popClose();
   document.querySelectorAll('#lyrsrc button').forEach(b=>b.classList.toggle('on',b.dataset.s===s));
   loadLyric();
 }
@@ -2047,10 +2211,16 @@ function paintLyr(){
   box.dataset.cur='';
   tickLyr(true);
 }
+let LASTLOAD=0;
+function curSec(){
+  let base=(S.pos_sec!==undefined&&S.pos_sec!==null)?S.pos_sec:hms(S.pos);
+  if(S.playing&&!S.paused&&LASTLOAD) base+=(Date.now()-LASTLOAD)/1000;
+  return base;
+}
 function tickLyr(force){
   const box=document.getElementById('lyr');
   if(!LYR.length||(!LYRAUTO&&!force))return;
-  const t=hms(S.pos);
+  const t=curSec();
   let k=-1;
   for(let i=0;i<LYR.length;i++){if(LYR[i][0]<=t)k=i;else break}
   if(!force&&String(k)===box.dataset.cur)return;
@@ -2058,8 +2228,9 @@ function tickLyr(force){
   const lines=box.querySelectorAll('.lyrline');
   lines.forEach((d,i)=>d.classList.toggle('on',i===k));
   if(lines[k]){
-    const top=lines[k].offsetTop||0;
-    box.scrollTop=Math.max(0,top-box.clientHeight/2+16);
+    const top=(lines[k].offsetTop||0)-(box.offsetTop||0);   // 相对滚动容器，别再跳到底部
+    const mid=top-box.clientHeight/2+(lines[k].offsetHeight||0)/2;
+    box.scrollTo?box.scrollTo({top:Math.max(0,mid),behavior:'smooth'}):0;
   }
 }
 function buildRow(it,n,k){
@@ -2091,7 +2262,7 @@ function buildRow(it,n,k){
   attachSwipe(li,k,it);
   return li;
 }
-function load(){fetch('/api/state').then(r=>r.json()).then(s=>{S=s;render()})}
+function load(){fetch('/api/state').then(r=>r.json()).then(s=>{S=s;LASTLOAD=Date.now();render()})}
 document.querySelectorAll('#modes button').forEach(b=>{
   b.onclick=()=>api('/api/mode',{mode:b.dataset.m}).then(load)});
 document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter')add('queue')});
@@ -2155,7 +2326,8 @@ rail.addEventListener('pointerup',padEnd);
 rail.addEventListener('pointercancel',padEnd);
 rail.addEventListener('pointerleave',padEnd);
 
-bindBar();load();setInterval(load,2000);
+bindBar();applyLyrStyle();if(typeof LYRAUTO!=='undefined'){const mb=document.getElementById('lyrmode');if(mb)mb.textContent=LYRAUTO?'自动':'手动'}
+load();setInterval(load,2000);setInterval(()=>tickLyr(false),250);
 </script></body></html>
 """
 
