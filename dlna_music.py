@@ -215,6 +215,10 @@ def http_get(url, referer="https://www.bilibili.com", ua=UA_PC, timeout=15, with
 
 def resolve_input(text):
     t = text.strip()
+    if "douyin.com" in t or "iesdouyin.com" in t:          # 抖音：分享页解析，免登录
+        return ("dy", t)
+    if re.fullmatch(r"\d{17,20}", t):                      # 裸视频 id
+        return ("dy", t)
     m = re.search(r"(BV[0-9A-Za-z]{10})", t)
     if m:
         return ("bvid", m.group(1))
@@ -250,22 +254,55 @@ def resolve_input(text):
     return (None, None)
 
 
+def _dy_follow(u, maxhop=6):
+    """跟一轮跳转，把每一跳 Location 都扒一遍找视频 id
+    （v.douyin.com 短链常常一跳就到首页，直接 urlopen 的 geturl() 会把中间的 video id 丢掉）"""
+    from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+    class _NR(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    op = build_opener(_NR)
+    cur = u
+    for _ in range(maxhop):
+        try:
+            r = op.open(Request(cur, headers={"User-Agent": UA_MOBILE}), timeout=20)
+            body = r.read(6000).decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") or ""
+            m = (re.search(r"video/(\d{6,})", loc) or re.search(r"modal_id=(\d{6,})", loc)
+                 or re.search(r"/(\d{17,})", loc))
+            if m:
+                return m.group(1)
+            if not loc:
+                return ""
+            cur = urllib.parse.urljoin(cur, loc)
+            continue
+        except Exception:
+            return ""
+        m = (re.search(r'"aweme_id"\s*:\s*"(\d+)"', body) or re.search(r"video/(\d{6,})", body)
+             or re.search(r"modal_id=(\d{6,})", body))
+        return m.group(1) if m else ""
+    return ""
+
+
 def dy_id(u):
-    """抖音链接 -> 视频 id（支持 v.douyin.com 短链，需要一次跳转）"""
-    m = re.search(r"(?:douyin\.com/(?:video|note|share/video)/)(\d{6,})", u)
+    """抖音链接 / 分享文本 / 裸 id -> 视频 id"""
+    u = (u or "").strip()
+    m = re.search(r"(?<!\d)(\d{17,20})(?!\d)", u)          # 裸 id 直接认
+    if m and "douyin" not in u:
+        return m.group(1)
+    m = re.search(r"(?:douyin\.com/(?:video|note|share/video)/|modal_id=|/)(\d{17,20})", u)
     if m:
         return m.group(1)
-    if "v.douyin.com" in u or "iesdouyin.com/share" in u:
-        try:
-            r = urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": UA_MOBILE}),
-                                        timeout=25)
-            final = r.geturl() or ""
-        except Exception:
-            final = u
-        m = re.search(r"/video/(\d{6,})", final) or re.search(r"(\d{16,})", final)
-        if m:
-            return m.group(1)
-    return ""
+    m = re.search(r"(https?://)?(?:v\.douyin\.com/\S+|(?:www\.|m\.)?douyin\.com/\S+)", u)
+    if not m:
+        return ""
+    link = m.group(0)
+    if not link.startswith("http"):
+        link = "https://" + link
+    return _dy_follow(link)
 
 
 def dy_info(vid, want_url=True):
@@ -417,7 +454,9 @@ def ensure_file(item):
         tmp = p + ".part"
         try:
             h = {"User-Agent": UA_PC, "Referer": "https://www.bilibili.com"}
-            if "163.com" in url or "126.net" in url:
+            if item.get("src") == "dy" or "aweme.snssdk.com" in url or "douyin" in url:
+                h = {"User-Agent": UA_MOBILE, "Referer": "https://www.douyin.com/"}
+            elif "163.com" in url or "126.net" in url:
                 h["Referer"] = "https://music.163.com/"
                 h["User-Agent"] = UA_PC
             else:
@@ -791,9 +830,11 @@ def media_url(item):
     return "http://%s:%d/f/%s" % (local_ip(), PORT, os.path.basename(cache_path(item)))
 
 
-def play_item(item):
+def play_item(item, bust=False):
     ensure_file(item)
     url = media_url(item)
+    if bust:
+        url += "?t=%d" % int(time.time())
     didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
             'xmlns:dc="http://purl.org/dc/elements/1.1/" '
             'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
@@ -805,6 +846,7 @@ def play_item(item):
     soap("SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI>%s</CurrentURI>"
          "<CurrentURIMetaData>%s</CurrentURIMetaData>" % (xml_esc(url), xml_esc(didl)))
     soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+    ENG["resume_pos"] = ""
 
 
 def get_pos():
@@ -931,7 +973,7 @@ class Engine(threading.Thread):
                     getattr(self, "do_" + name)(**kw)
                 except Exception as e:
                     ENG["msg"] = "出错：%s" % e
-            if ENG["playing"]:
+            if True:
                 try:
                     self.monitor()
                 except Exception as e:
@@ -1002,41 +1044,46 @@ class Engine(threading.Thread):
             ENG["msg"] = "暂停失败：%s" % e
         ENG["playing"] = False
         ENG["paused"] = True
+        ENG["resume_pos"] = ENG.get("cur_pos") or ENG.get("resume_pos") or "00:00:00"
 
     def do_resume(self):
-        """小爱 Pause 之后引擎是死的：TransportState 谎报 PLAYING、单发 Play 不动、
-        连 Stop 也要留个空档。实测唯一稳的顺序是：
-        Stop → 等 1.2s → 重新推同一个 URI → Seek 回原位置。
-        代价是约 3 秒重新缓冲，换来「继续」真的能继续，且不从头上重播。"""
+        """小爱 Pause 的真相（2026-12-19 实测，别再改回去）：
+        Pause 后设备转 STOPPED、单发 Play 完全不动，
+        **但只要发一个 Seek 到当前秒数，它就真的接着播**——不重推、不重新缓冲、不从头上重播。
+        所以「继续」= Seek(cur+1) + 把监控恢复，1 秒内出声。"""
         if not (0 <= ENG["index"] < len(ENG["queue"])):
             ENG["msg"] = "没有可继续的曲目"
             return
-        item = dict(ENG["queue"][ENG["index"]])
-        base = hms2s(ENG.get("cur_pos") or "00:00:00")
-        try:
-            soap("Stop", "<InstanceID>0</InstanceID>")
-        except Exception:
-            pass
-        time.sleep(1.2)
-        try:
-            play_item(item)
-        except Exception as e:
-            ENG["msg"] = "继续失败：%s" % e
-            return
-        time.sleep(1.0)
-        if base > 3:
+        base = hms2s(ENG.get("resume_pos") or ENG.get("cur_pos") or "00:00:00")
+        if base < 1:
+            base = hms2s(ENG.get("cur_pos") or "00:00:00")
+        print("[resume] base=%s idx=%s" % (base, ENG["index"]), flush=True)
+        ok = False
+        for _ in range(3):
+            try:
+                soap("Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit>"
+                             "<Target>%s</Target>" % time.strftime("%H:%M:%S", time.gmtime(int(base) + 1)))
+                print("[resume] seek->%s" % (int(base) + 1), flush=True)
+            except Exception:
+                pass
             for _ in range(3):
+                time.sleep(0.5)
                 try:
-                    soap("Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit>"
-                                 "<Target>%s</Target>" % time.strftime("%H:%M:%S", time.gmtime(int(base))))
-                    break
-                except Exception:
-                    time.sleep(0.5)
+                    p1 = hms2s(get_pos()[0])
+                    print("[resume] pos %s (target base %s)" % (p1, base), flush=True)
+                    if p1 >= base:                 # 位置已跳到目标附近即算继续成功
+                        ok = True
+                        break
+                except Exception as e:
+                    print("[resume] err %r" % e, flush=True)
+            if ok:
+                break
         self.started_at = time.time() - base
         ENG["playing"] = True
         ENG["paused"] = False
         ENG["cur_pos"] = time.strftime("%H:%M:%S", time.gmtime(int(base)))
-        ENG["msg"] = "" if base < 3 else "已从 %s 继续" % fmt(base)
+        ENG["resume_pos"] = ""
+        ENG["msg"] = "" if ok else "小爱没响应，请再点一次继续"
 
     def do_stop(self):
         ENG["playing"] = False
@@ -1095,7 +1142,7 @@ class Engine(threading.Thread):
             ENG["paused"] = True
             ENG["msg"] = "定时停止：已暂停播放"
             save()
-        if dur > 0 and (pos >= dur - 2 or elapsed >= dur + 4):
+        if ENG["playing"] and dur > 0 and (pos >= dur - 2 or elapsed >= dur + 4):
             ENG["playing"] = False
             self.do_next()
 
@@ -1474,7 +1521,7 @@ def add_from_text(text, target="queue"):
         try:
             vid = dy_id(val)
             if not vid:
-                return {"ok": False, "error": "没从链接里认出抖音视频 id"}
+                return {"ok": False, "error": "没认出抖音视频 id：短链可能过期或被截断，换完整链接或直接粘视频页链接"}
             title, dur, mp4 = dy_info(vid)
         except Exception as e:
             return {"ok": False, "error": "抖音解析失败：%s" % e}
@@ -1774,7 +1821,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
  border:1px solid #cfc3ab;box-sizing:border-box}
 .swatch.on{outline:2px solid #8c1f28;outline-offset:1px}
 .lyr{position:relative}
-.lyrline{font-size:var(--ls,15px);font-weight:var(--lw,400)}
+.lyrline{font-size:var(--ls,15px);font-weight:var(--lw,400);color:var(--lc,#4a4034)}
 .lyrline.on{font-size:calc(var(--ls,15px) + 1px)}
 /* ---- v8 end ---- */
 </style></head><body>
@@ -1803,7 +1850,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   </div>
   <div class="sleep">
     <span class="lb">定时停止</span>
-    <input id="sleepin" type="number" min="0" max="600" inputmode="numeric" placeholder="分钟（0 或留空＝不定时）">
+    <input id="sleepin" type="number" min="0" max="600" inputmode="numeric" placeholder="分钟">
     <span class="left" id="sleepleft"></span>
   </div>
 </div>
@@ -1822,7 +1869,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 <div class="pop" id="pop"></div>
 
 <div class="card">
-  <h2>添加音乐（B站 / 抖音 / 网易云 / 直链）</h2>
+  <h2>添加音乐</h2>
   <input type="text" id="inp" placeholder="粘贴 B站 / 抖音 / 网易云 链接或分享文本">
   <div class="row">
     <button class="btn" style="flex:1" onclick="add('queue')">加入待播放</button>
@@ -2225,7 +2272,7 @@ function tickLyr(force){
   const lines=box.querySelectorAll('.lyrline');
   lines.forEach((d,i)=>d.classList.toggle('on',i===k));
   if(lines[k]){
-    const top=(lines[k].offsetTop||0)-(box.offsetTop||0);   // 相对滚动容器，别再跳到底部
+    const top=(lines[k].offsetTop||0);   // .lyr 已 position:relative，这个值就是相对容器
     const mid=top-box.clientHeight/2+(lines[k].offsetHeight||0)/2;
     box.scrollTo?box.scrollTo({top:Math.max(0,mid),behavior:'smooth'}):0;
   }
