@@ -10,6 +10,7 @@ DLNA 音乐中控（原 ZUK 音乐中控）
 import http.server, urllib.request, urllib.parse, urllib.error
 import http.cookiejar
 import json, os, re, sys, time, threading, socket, random, hashlib
+import subprocess, shutil
 
 BASE = os.environ.get("DLNA_HOME") or os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(BASE, "cache")
@@ -241,6 +242,9 @@ def resolve_input(text):
     m = re.search(r"https?://\S+?\.(mp3|m4a|aac|flac|ogg|wav)(?:\?\S*)?\b", t, re.I)
     if m:
         return ("audio", m.group(0))
+    m = re.search(r"https?://[^\s，。、）)]+", t)          # 其余站点统一交给 yt-dlp
+    if m:
+        return ("site", m.group(0))
     return (None, None)
 
 
@@ -301,6 +305,8 @@ def stream_candidates(item):
     """返回 [(url, kind, bw)]，按优先级：高码率mp4(已验证容器) → dash音频 → 标准mp4 → html5"""
     if item.get("src") == "url":
         return [(item.get("url"), "url", 0)]
+    if item.get("src") == "site":                     # 通用站点：交给 yt-dlp 取音频直链
+        return [(ytdlp_url(item.get("url")), "url", 0)]
     bv, cid = item["bvid"], item["cid"]
     out = []
     # 1) 高码率 mp4（登录后 qn=80；与已验证可播容器一致）
@@ -466,6 +472,51 @@ def ssdp_find(timeout=3.0):
 
 # ------------------------------------------------ 歌词（lrclib 优先，网易云兜底）
 LYRICFILE = os.path.join(BASE, "lyric.json")
+T2SFILE = os.path.join(BASE, "t2s.json")
+try:
+    with open(T2SFILE, "r", encoding="utf-8") as _f:
+        T2S = json.load(_f)
+except Exception:
+    T2S = {}
+
+
+def to_simplified(s):
+    """繁体 -> 简体（用 OpenCC 的 TSCharacters 表，缺表则原样返回）"""
+    if not T2S or not s:
+        return s
+    return "".join(T2S.get(ch, ch) for ch in s)
+
+
+YTDLP_LIB = os.path.join(BASE, "pylibs")     # 解压安装的 yt-dlp 模块目录
+
+
+def _yt(args, timeout=150):
+    env = dict(os.environ)
+    if os.path.isdir(YTDLP_LIB):
+        env["PYTHONPATH"] = YTDLP_LIB + ((":" + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    exe = shutil.which("yt-dlp")
+    cmd = ([exe] if exe else [sys.executable, "-m", "yt_dlp"]) + args
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def ytdlp_meta(url):
+    """通用站点解析（yt-dlp）：返回 (标题, 秒)"""
+    p = _yt(["-J", "--no-playlist", "--no-warnings", "-q", url], 120)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or "解析失败").strip().splitlines()[-1][:120])
+    d = json.loads(p.stdout)
+    return (d.get("title") or "未知标题"), int(d.get("duration") or 0)
+
+
+def ytdlp_url(url):
+    """通用站点取音频直链"""
+    p = _yt(["-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", "-q", url])
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or "取流失败").strip().splitlines()[-1][:120])
+    for line in p.stdout.splitlines():
+        if line.startswith("http"):
+            return line.strip()
+    raise RuntimeError("yt-dlp 没返回可用的流地址")
 
 
 def _lyric_load():
@@ -531,26 +582,31 @@ def _http_json(url, timeout=12, headers=None):
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
 
 
-def lyric_get(bvid, cid, title, netid=""):
+def lyric_get(bvid, cid, title, netid="", src="auto"):
     key = ("ne:%s" % netid) if netid else ("%s:%s" % (bvid or "", cid or "0"))
     db = _lyric_load()
-    if key in db:
+    if key in db and src in ("auto", db[key].get("source", "")):
         r = dict(db[key])
+        r["lines"] = [[t, to_simplified(x)] for t, x in r.get("lines", [])]
         r["ok"] = True
         r["cached"] = True
         return r
     name, artist = _split_title(title)
     res = {"ok": False, "lines": [], "source": "", "name": name, "artist": artist}
-    if netid:                                   # 网易云条目：直接按 id 取歌词，最准
+    def _fin(lines, source):
+        lines = [[t, to_simplified(x)] for t, x in lines]
+        db[key] = {"lines": lines, "source": source, "name": name, "artist": artist}
+        _lyric_save(db)
+        res.update(ok=True, lines=lines, source=source)
+        return res
+
+    if netid and src in ("auto", "netease"):     # 网易云条目：直接按 id 取歌词，最准
         try:
             d = _http_json("https://music.163.com/api/song/lyric?os=pc&id=%s&lv=-1&kv=-1&tv=-1" % netid,
                            headers={"Referer": "https://music.163.com/"})
             lines = _lrc_parse((d.get("lrc") or {}).get("lyric") or "")
             if lines:
-                res.update(ok=True, lines=lines, source="netease")
-                db[key] = {"lines": lines, "source": "netease", "name": name, "artist": artist}
-                _lyric_save(db)
-                return res
+                return _fin(lines, "netease")
         except Exception:
             pass
     # 1) lrclib（开源库，免密钥）
@@ -561,21 +617,19 @@ def lyric_get(bvid, cid, title, netid=""):
     if name:
         tries.append({"track_name": name})
         tries.append({"q": name})
-    for qs in tries:
+    if src in ("auto", "lrclib"):
+      for qs in tries:
         try:
             u = "https://lrclib.net/api/search?" + urllib.parse.urlencode(qs)
             for hit in _http_json(u)[:5]:
                 lrc = hit.get("syncedLyrics") or ""
                 lines = _lrc_parse(lrc)
                 if lines:
-                    res.update(ok=True, lines=lines, source="lrclib",
-                               name=hit.get("trackName") or name,
-                               artist=hit.get("artistName") or artist)
-                    break
+                    name = hit.get("trackName") or name
+                    artist = hit.get("artistName") or artist
+                    return _fin(lines, "lrclib")
         except Exception:
             pass
-        if res["ok"]:
-            break
     # 2) 网易云兜底
     if not res["ok"] and name:
         try:
@@ -587,7 +641,7 @@ def lyric_get(bvid, cid, title, netid=""):
                 d = _http_json("https://music.163.com/api/song/lyric?os=pc&id=%s&lv=-1&kv=-1&tv=-1" % sid,
                                headers={"Referer": "https://music.163.com/"})
                 lines = _lrc_parse((d.get("lrc") or {}).get("lyric") or "")
-                if lines:
+                if len(lines) >= 5:            # 少于 5 行多半是搜索匹配错歌（只剩作曲/作词行）
                     res.update(ok=True, lines=lines, source="netease",
                                name=song.get("name") or name, artist=artist)
                     break
@@ -1087,7 +1141,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(lyric_get((q.get("bvid") or [""])[0],
                                      (q.get("cid") or ["0"])[0],
                                      (q.get("title") or [""])[0],
-                                     (q.get("netid") or [""])[0]))
+                                     (q.get("netid") or [""])[0],
+                                     (q.get("src") or ["auto"])[0]))
             except Exception as e:
                 self._json({"ok": False, "lines": [], "error": str(e)})
             return
@@ -1343,7 +1398,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def add_from_text(text, target="queue"):
     kind, val = resolve_input(text)
     if not kind:
-        return {"ok": False, "error": "没识别出链接（支持 B站 / 网易云单曲·歌单 / .mp3直链）"}
+        return {"ok": False, "error": "没识别出链接（支持 B站 / 网易云单曲·歌单 / 音频直链 / 其他站点走 yt-dlp）"}
+    if kind == "site":
+        try:
+            title, dur = ytdlp_meta(val)
+        except Exception as e:
+            return {"ok": False, "error": "yt-dlp 解析失败：%s" % e}
+        with LOCK:
+            bucket = ENG["favs"] if target == "favs" else ENG["queue"]
+            base = int(time.time() * 1000) % 900000000
+            bucket.append({"id": base + len(bucket), "src": "site", "url": val,
+                           "bvid": "", "cid": 0, "title": title, "dur": dur})
+            if target != "favs" and ENG["index"] < 0:
+                ENG["index"] = 0
+            total = len(bucket)
+        save()
+        return {"ok": True, "added": 1, "total": total, "video": title, "target": target}
     if kind == "audio":
         val = val or ""
         with LOCK:
@@ -1573,6 +1643,27 @@ li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
 #floatbar button{font-size:13px;padding:6px 15px;border-radius:9px}
 .tip{margin:6px 0 0;line-height:1.65}
 #logintip{margin-top:5px}
+/* ---- v7 ---- */
+header .sub{line-height:1.42}
+header .sub .d1{display:block;font-size:12.5px;color:#5f5341}
+header .sub .d1 b{color:#3d352a;font-weight:700}
+header .sub .d2{display:block;font-size:10.5px;color:#a89c86;margin-top:1px;
+ font-variant-numeric:tabular-nums}
+.lyrhead{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap}
+.lyrhead h2{cursor:pointer;user-select:none}
+.lyrhead h2 i{font-style:normal;font-size:10px;color:#a89c86;margin-right:4px;vertical-align:1px}
+.lyrsrc{display:flex;align-items:center;gap:3px;flex-shrink:0}
+.lyrsrc b{font-size:10px;color:#b6ab97;font-weight:400;margin-right:1px}
+.lyrsrc button{font-size:10.5px;line-height:1;padding:3px 6px;border-radius:6px;
+ border:1px solid #e2d7c2;background:#fffdf7;color:#7d7160;font-family:inherit}
+.lyrsrc button.on{background:var(--red);color:#fff6ea;border-color:var(--red)}
+.bar{overflow:visible;position:relative}
+.bar i{position:relative}
+.bar i::after{content:'';position:absolute;right:-5px;top:50%;margin-top:-5px;
+ width:10px;height:10px;border-radius:50%;background:#fffaf0;
+ box-shadow:0 1px 3px rgba(0,0,0,.4)}
+input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5px}
+/* ---- v7 end ---- */
 </style></head><body>
 <header>
  <h1>DLNA 音乐中控</h1>
@@ -1599,19 +1690,22 @@ li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
   </div>
   <div class="sleep">
     <span class="lb">定时停止</span>
-    <input id="sleepin" type="number" min="1" max="600" inputmode="numeric" placeholder="分钟">
-    <button class="ok" onclick="sleepSet()">确定</button>
-    <button class="off" onclick="sleepSet(0)">取消</button>
+    <input id="sleepin" type="number" min="0" max="600" inputmode="numeric" placeholder="分钟（0 或留空＝不定时）">
     <span class="left" id="sleepleft"></span>
   </div>
 </div>
 
 <div class="card">
-  <div class="lyrhead"><h2>歌词</h2>
-    <span>
-      <button class="btn ghost mini" id="lyrmode" onclick="lyrMode()">自动</button>
-      <button class="btn ghost mini" onclick="lyrToggle()">隐藏</button>
-    </span></div>
+  <div class="lyrhead">
+    <h2 id="lyrh" onclick="lyrToggle()"><i id="lyrcaret">▾</i>歌词</h2>
+    <span class="lyrsrc">
+      <button id="lyrmode" onclick="lyrMode()" title="歌词滚动：自动跟随 / 手动">自动</button>
+      <b>源</b>
+      <button data-s="auto" class="on" onclick="lyrSrc('auto')">自动</button>
+      <button data-s="netease" onclick="lyrSrc('netease')">网易云</button>
+      <button data-s="lrclib" onclick="lyrSrc('lrclib')">lrclib</button>
+    </span>
+  </div>
   <div class="lyr" id="lyr"><div class="lyrline">播放后自动加载歌词</div></div>
 </div>
 
@@ -1815,9 +1909,9 @@ function fm(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%
 function render(){
   if(SWIPING)return;            // 手指正在滑动时不要重建 DOM
   const nm=S.devname||S.device||'未连接';
-  document.getElementById('dev').textContent=
-    '设备 '+(S.devmodel?S.devmodel+' ':'')+nm
-    +(S.host?'　本机 '+S.host:'')+(S.devip?'　音箱 '+S.devip:'');
+  document.getElementById('dev').innerHTML=
+    '<span class="d1">设备 <b>'+(S.devmodel?S.devmodel+' ':'')+nm+'</b></span>'
+    +'<span class="d2">本机 '+(S.host||'—')+'　·　音箱 '+(S.devip||'—')+'</span>';
   const sl=S.sleep_left||0;
   document.getElementById('sleepleft').textContent=sl>0?('剩余 '+fm(sl)):'';
   const c=S.cur;
@@ -1873,17 +1967,18 @@ function renderList(){
 }
 
 /* ---------- 定时停止 ---------- */
-function sleepSet(m){
-  if(m===undefined){
-    const el=document.getElementById('sleepin');
-    m=parseInt((el&&el.value)||'0',10)||0;
-  }
-  m=Math.max(0,Math.min(600,m));
-  api('/api/sleep',{min:m}).then(()=>{
-    const el=document.getElementById('sleepin');
-    if(el)el.value='';
-    load();
-  });
+let SLEEPT=null;
+function sleepApply(){
+  const el=document.getElementById('sleepin');
+  const raw=((el&&el.value)||'').trim();
+  const m=raw===''?0:(parseInt(raw,10)||0);      // 留空或 0 = 不定时
+  api('/api/sleep',{min:Math.max(0,Math.min(600,m))}).then(load);
+}
+function bindSleep(){
+  const el=document.getElementById('sleepin');
+  if(!el)return;
+  el.addEventListener('input',()=>{clearTimeout(SLEEPT);SLEEPT=setTimeout(sleepApply,900)});
+  el.addEventListener('change',()=>{clearTimeout(SLEEPT);sleepApply()});
 }
 
 /* ---------- 进度条拖动跳转 ---------- */
@@ -1914,7 +2009,14 @@ function lyrMode(){
 function lyrToggle(){
   LYRBOX_HIDE=!LYRBOX_HIDE;
   document.getElementById('lyr').classList.toggle('hide',LYRBOX_HIDE);
-  document.getElementById('lyrtog').textContent=LYRBOX_HIDE?'显示':'隐藏';
+  const c=document.getElementById('lyrcaret');
+  if(c)c.textContent=LYRBOX_HIDE?'▸':'▾';
+}
+let LYRSRC='auto';
+function lyrSrc(s){
+  LYRSRC=s; LYKEY='';
+  document.querySelectorAll('#lyrsrc button').forEach(b=>b.classList.toggle('on',b.dataset.s===s));
+  loadLyric();
 }
 function loadLyric(){
   const c=S.cur;
@@ -1923,7 +2025,7 @@ function loadLyric(){
   if(key===LYKEY)return;
   LYKEY=key; LYR=[];
   document.getElementById('lyr').innerHTML='<div class="lyrline">找歌词中…</div>';
-  fetch('/api/lyric?bvid='+encodeURIComponent(c.bvid||'')+'&cid='+(c.cid||0)
+  fetch('/api/lyric?src='+LYRSRC+'&bvid='+encodeURIComponent(c.bvid||'')+'&cid='+(c.cid||0)
     +'&netid='+encodeURIComponent(c.netid||'')+'&title='+encodeURIComponent(c.title||''))
     .then(r=>r.json()).then(r=>{LYR=r.lines||[];paintLyr()}).catch(()=>{});
 }
@@ -1993,6 +2095,7 @@ function load(){fetch('/api/state').then(r=>r.json()).then(s=>{S=s;render()})}
 document.querySelectorAll('#modes button').forEach(b=>{
   b.onclick=()=>api('/api/mode',{mode:b.dataset.m}).then(load)});
 document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter')add('queue')});
+bindSleep();
 let qrt=null;
 function hideq(){document.getElementById('logincard').classList.add('hide');
   if(qrt){clearInterval(qrt);qrt=null}}

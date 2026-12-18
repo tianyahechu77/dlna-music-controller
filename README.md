@@ -94,13 +94,27 @@ python3 dlna_music.py
 | B站 | 视频 / 合集 / BV号 | 主力通道，可匿名取流 |
 | 网易云音乐 | 单曲、歌单（最多 100 首） | 直接粘 `music.163.com` 链接；**VIP/无版权曲目会返回 404**，实测热榜约 6/10 可播 |
 | 任意直链 | `.mp3 / .m4a / .flac / .aac` | 直接粘 URL |
-| QQ音乐 / 酷狗 / 抖音 / YouTube | 未支持 | 都需私有签名或加密，接口随时会变；宁可没有也不放一个时好时坏的功能 |
+| 其他站点（抖音/快手/YouTube/微博…） | 装了 `yt-dlp` 就行 | 走 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 通用解析。实测两条硬约束：**抖音要求带 fresh cookie**；**YouTube/Vimeo 等境外站在国内网络直连不通**（要梯子） |
+
+`yt-dlp` 是可选的：不装也能用 B站 / 网易云 / 直链。装法（免 pip，纯 Python 模块）：
+
+```bash
+# 从任意机器下 wheel，scp 到本目录后解压
+python3 -c "import zipfile;zipfile.ZipFile('yt_dlp-xxx-py3-none-any.whl').extractall('pylibs')"
+```
 
 ## 歌词来源与准确度
+
+点「歌词」两个字可以折叠/展开歌词窗口。
 
 1. 优先 [lrclib.net](https://lrclib.net)（开源歌词库，免密钥，时间轴为 LRC）
 2. 兜底 网易云音乐公开歌词接口（网易云条目直接按歌曲 id 取，最准）
 3. 都找不到时显示「没找到这首歌的歌词」
+
+**繁体歌词**：lrclib 上不少台湾/粤语歌是繁体，取回后自动转简体（用 OpenCC 的 `TSCharacters` 表，
+存为同目录 `t2s.json`，缺这个文件就原样显示）。
+
+**源可以手动切换**：歌词标题右侧有 `自动 / 网易云 / lrclib` 三个小按钮，匹配错的时候点一下换源。
 
 **准不准**：歌词时间轴本身是准的，误差来自「你放的这个版本」和「歌词对应的录音版本」不是同一版——
 现场版、翻唱、剪辑合集会整体偏移。所以界面提供两种模式：
