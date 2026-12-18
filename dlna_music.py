@@ -230,7 +230,58 @@ def resolve_input(text):
     m = re.search(r"av(\d+)", t, re.I)
     if m:
         return ("aid", m.group(1))
+    if "163.com" in t:                                  # 网易云：歌单先判，避免 id 抢走
+        m = re.search(r"playlist\?id=(\d+)", t) or re.search(r"music\.163\.com/(?:#/)?playlist/(\d+)", t)
+        if m:
+            return ("ne_list", m.group(1))
+        m = re.search(r"[?&]id=(\d+)", t) or re.search(r"music\.163\.com/(?:#/)?song/(\d+)", t)
+        if m:
+            return ("ne_song", m.group(1))
+        return (None, None)
+    m = re.search(r"https?://\S+?\.(mp3|m4a|aac|flac|ogg|wav)(?:\?\S*)?\b", t, re.I)
+    if m:
+        return ("audio", m.group(0))
     return (None, None)
+
+
+def ne_song(sid):
+    """网易云单曲信息 -> (标题, 秒)"""
+    d = _http_json("https://music.163.com/api/song/detail?ids=[%s]" % sid,
+                   headers={"Referer": "https://music.163.com/"})
+    s = (d.get("songs") or [{}])[0]
+    name = s.get("name") or ("网易云 " + str(sid))
+    ar = "、".join(a.get("name", "") for a in (s.get("artists") or []) if a.get("name"))
+    return (name + (" - " + ar if ar else ""), int((s.get("duration") or 0) / 1000))
+
+
+def ne_playlist(pid, limit=100):
+    """网易云歌单曲目 -> [(标题, 秒, song_id)]"""
+    d = _http_json("https://music.163.com/api/v6/playlist/detail?id=%s" % pid,
+                   headers={"Referer": "https://music.163.com/"})
+    pl = d.get("playlist") or {}
+    out = []
+    track_ids = [t.get("id") for t in (pl.get("trackIds") or []) if t.get("id")][:limit]
+    if not track_ids:
+        track_ids = [t.get("id") for t in (pl.get("tracks") or []) if t.get("id")][:limit]
+    tracks = {}
+    need = list(track_ids)                      # 一律补详情：歌单列表里的曲目常缺时长/歌手
+    for i in range(0, len(need), 50):          # 分批补全曲目详情
+        chunk = need[i:i + 50]
+        try:
+            dd = _http_json("https://music.163.com/api/song/detail?ids=[%s]"
+                            % ",".join(str(x) for x in chunk),
+                            headers={"Referer": "https://music.163.com/"})
+            for s in dd.get("songs") or []:
+                tracks[s.get("id")] = s
+        except Exception:
+            pass
+    for tid in track_ids:
+        s = tracks.get(tid) or {}
+        name = s.get("name") or ("网易云 " + str(tid))
+        ar = "、".join(a.get("name", "") for a in (s.get("artists") or []) if a.get("name"))
+        out.append((name + (" - " + ar if ar else ""), int((s.get("duration") or 0) / 1000), tid,
+                    (s.get("al") or {}).get("name") or ""))
+    return out
 
 
 def video_meta(bv=None, aid=None):
@@ -248,6 +299,8 @@ def pagelist(bv=None, aid=None):
 # ---------------------------------------------------------------- 取流
 def stream_candidates(item):
     """返回 [(url, kind, bw)]，按优先级：高码率mp4(已验证容器) → dash音频 → 标准mp4 → html5"""
+    if item.get("src") == "url":
+        return [(item.get("url"), "url", 0)]
     bv, cid = item["bvid"], item["cid"]
     out = []
     # 1) 高码率 mp4（登录后 qn=80；与已验证可播容器一致）
@@ -296,6 +349,9 @@ def stream_candidates(item):
 
 
 def cache_path(item):
+    if item.get("src") == "url":
+        h = hashlib.md5((str(item.get("url")) or "").encode()).hexdigest()[:16]
+        return os.path.join(CACHE, h + ".bin")
     h = hashlib.md5(("%s_%s_%s_%d" % (item["bvid"], item["cid"], ENG.get("quality"),
                                       1 if logged_in() else 0)).encode()).hexdigest()[:16]
     return os.path.join(CACHE, h + ".mp4")   # 统一 mp4 扩展，容器内是 audio/mp4
@@ -310,10 +366,24 @@ def ensure_file(item):
         tmp = p + ".part"
         try:
             h = {"User-Agent": UA_PC, "Referer": "https://www.bilibili.com"}
-            ck = cookie_header()
-            if ck:
-                h["Cookie"] = ck
+            if "163.com" in url or "126.net" in url:
+                h["Referer"] = "https://music.163.com/"
+                h["User-Agent"] = UA_PC
+            else:
+                ck = cookie_header()
+                if ck:
+                    h["Cookie"] = ck
             r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
+            ct = (r.headers.get("Content-Type") or "").lower()
+            if kind == "url" and "audio" not in ct and "octet-stream" not in ct:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                last = "该曲目无版权或需登录（%s）" % (ct or "未知类型")
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                continue
             with open(tmp, "wb") as f:
                 while True:
                     c = r.read(131072)
@@ -461,8 +531,8 @@ def _http_json(url, timeout=12, headers=None):
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
 
 
-def lyric_get(bvid, cid, title):
-    key = "%s:%s" % (bvid or "", cid or "0")
+def lyric_get(bvid, cid, title, netid=""):
+    key = ("ne:%s" % netid) if netid else ("%s:%s" % (bvid or "", cid or "0"))
     db = _lyric_load()
     if key in db:
         r = dict(db[key])
@@ -471,6 +541,18 @@ def lyric_get(bvid, cid, title):
         return r
     name, artist = _split_title(title)
     res = {"ok": False, "lines": [], "source": "", "name": name, "artist": artist}
+    if netid:                                   # 网易云条目：直接按 id 取歌词，最准
+        try:
+            d = _http_json("https://music.163.com/api/song/lyric?os=pc&id=%s&lv=-1&kv=-1&tv=-1" % netid,
+                           headers={"Referer": "https://music.163.com/"})
+            lines = _lrc_parse((d.get("lrc") or {}).get("lyric") or "")
+            if lines:
+                res.update(ok=True, lines=lines, source="netease")
+                db[key] = {"lines": lines, "source": "netease", "name": name, "artist": artist}
+                _lyric_save(db)
+                return res
+        except Exception:
+            pass
     # 1) lrclib（开源库，免密钥）
     tries = []
     if name and artist:
@@ -978,6 +1060,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "pos": ENG["cur_pos"], "dur": fmt(ENG["cur_dur"]) if ENG["cur_dur"] else "0:00",
             "msg": ENG["msg"], "device": DEV["name"] or ENG["device"],
             "host": local_ip(), "cur": cur,
+            "devip": DEV.get("ip") or "",
             "devname": (DEV.get("name") or "").strip(),
             "devmodel": (DEV.get("model") or "").strip(),
             "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
@@ -1003,7 +1086,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 self._json(lyric_get((q.get("bvid") or [""])[0],
                                      (q.get("cid") or ["0"])[0],
-                                     (q.get("title") or [""])[0]))
+                                     (q.get("title") or [""])[0],
+                                     (q.get("netid") or [""])[0]))
             except Exception as e:
                 self._json({"ok": False, "lines": [], "error": str(e)})
             return
@@ -1021,6 +1105,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(login_poll(key))
             except Exception as e:
                 self._json({"ok": False, "msg": "轮询失败：%s" % e})
+            return
+        if p.startswith("/f/") and p.endswith(".bin"):
+            self._file(os.path.join(CACHE, os.path.basename(p)), "audio/mpeg")
             return
         if p.startswith("/f/"):
             self._file(os.path.join(CACHE, os.path.basename(p[3:])), "audio/mp4")
@@ -1204,6 +1291,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if q in ("auto", "high", "std"):
                     ENG["quality"] = q; save()
                 self._json({"ok": True, "quality": ENG["quality"]}); return
+            if p == "/api/seek":
+                try:
+                    sec = max(0, int(float(body.get("sec") or 0)))
+                except Exception:
+                    sec = 0
+                try:
+                    soap("Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit>"
+                                "<Target>%02d:%02d:%02d</Target>" % (sec // 3600, (sec % 3600) // 60, sec % 60))
+                    ENG["cur_pos"] = fmt(sec)
+                    ENG["elapsed"] = time.time()
+                    ENG["msg"] = "已跳到 " + fmt(sec)
+                except Exception as e:
+                    ENG["msg"] = "跳转失败：%s" % e
+                self._json({"ok": True, "sec": sec}); return
             if p == "/api/sleep":
                 try:
                     m = int(body.get("min") or 0)
@@ -1242,7 +1343,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def add_from_text(text, target="queue"):
     kind, val = resolve_input(text)
     if not kind:
-        return {"ok": False, "error": "没识别出 B站 链接或 BV 号"}
+        return {"ok": False, "error": "没识别出链接（支持 B站 / 网易云单曲·歌单 / .mp3直链）"}
+    if kind == "audio":
+        val = val or ""
+        with LOCK:
+            bucket = ENG["favs"] if target == "favs" else ENG["queue"]
+            base = int(time.time() * 1000) % 900000000
+            name = urllib.parse.unquote(val.rsplit("/", 1)[-1].split("?")[0]) or "直链音频"
+            bucket.append({"id": base + len(bucket), "src": "url", "url": val,
+                           "bvid": "", "cid": 0, "title": name, "dur": 0})
+            if target != "favs" and ENG["index"] < 0:
+                ENG["index"] = 0
+            total = len(bucket)
+        save()
+        return {"ok": True, "added": 1, "total": total, "video": name, "target": target}
+    if kind in ("ne_song", "ne_list"):
+        rows = []
+        try:
+            if kind == "ne_song":
+                title, dur = ne_song(val)
+                rows = [(title, dur, val, "")]
+            else:
+                rows = ne_playlist(val)
+        except Exception as e:
+            return {"ok": False, "error": "网易云解析失败：%s" % e}
+        if not rows:
+            return {"ok": False, "error": "这个歌单没有可播放曲目"}
+        with LOCK:
+            bucket = ENG["favs"] if target == "favs" else ENG["queue"]
+            have = {x.get("netid") for x in bucket}
+            base = int(time.time() * 1000) % 900000000
+            added = 0
+            for title, dur, sid, alb in rows:
+                if sid in have:
+                    continue
+                bucket.append({"id": base + added + len(bucket), "src": "url", "netid": str(sid),
+                               "url": "https://music.163.com/song/media/outer/url?id=%s.mp3" % sid,
+                               "bvid": "", "cid": 0, "title": title, "dur": int(dur or 0)})
+                added += 1
+            if target != "favs" and added and ENG["index"] < 0:
+                ENG["index"] = 0
+            total = len(bucket)
+        save()
+        return {"ok": True, "added": added, "total": total,
+                "video": "网易云" + ("歌单 %s" % val if kind == "ne_list" else "单曲"), "target": target}
     try:
         meta = video_meta(bv=val) if kind == "bvid" else video_meta(aid=val)
         bv = meta.get("bvid") or val
@@ -1396,11 +1540,17 @@ h2{font-size:13px;margin:0 0 9px;color:var(--grey);font-weight:600;letter-spacin
 .hide{display:none}
 .badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:8px;
  background:rgba(184,148,95,.18);color:#8a6a2f;margin-left:6px}
+/* ---- v6 ---- */
+.barwrap{padding:11px 0;margin:-7px 0;cursor:pointer;touch-action:none}
+.sleep .lb{color:#b8860b;font-weight:600}
+.sleep input{width:58px;font-size:12px;padding:4px 6px;border-radius:7px;border:1px solid #e2d7c2;
+ background:#fffdf7;color:#4a4034;font-family:inherit;text-align:center}
+.sleep .ok{background:#8c1f28;color:#fff6ea;border-color:#8c1f28}
+.sleep .off{background:#fffdf7;color:#8a7c66}
+.sleep button{padding:4px 11px}
+.lyr .lyrline{cursor:pointer}
+#lyrmode.on{background:#8c1f28;color:#fff6ea;border-color:#8c1f28}
 /* ---- v5 ---- */
-.mline{display:flex;align-items:center;justify-content:center;gap:9px;margin:1px 0 5px;
- color:#b99a63;font-size:13px;line-height:1}
-.mline i{display:block;width:104px;height:1px;
- background:linear-gradient(90deg,transparent,#dcc9a3 25%,#dcc9a3 75%,transparent)}
 header h1{font-size:21px;letter-spacing:.5px}
 header .sub{font-size:12px;color:#8a7c66}
 .sleep{display:flex;align-items:center;gap:5px;margin-top:11px;flex-wrap:wrap;
@@ -1426,7 +1576,6 @@ li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
 </style></head><body>
 <header>
  <h1>DLNA 音乐中控</h1>
- <div class="mline"><span>&#9835;</span><i></i><span>&#128266;</span></div>
  <div class="sub" id="dev">正在找音响…</div>
 </header>
 <div class="wrap">
@@ -1434,7 +1583,7 @@ li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
 <div class="card now">
   <div class="t" id="nowt">未播放</div>
   <div class="p" id="nowp"></div>
-  <div class="bar"><i id="bar"></i></div>
+  <div class="barwrap" id="barwrap"><div class="bar"><i id="bar"></i></div></div>
   <div class="times"><span id="tp">0:00</span><span id="td">0:00</span></div>
   <div class="ctrl">
     <button onclick="act('prev')">上一首</button>
@@ -1450,18 +1599,19 @@ li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
   </div>
   <div class="sleep">
     <span class="lb">定时停止</span>
-    <button data-s="0" onclick="sleepSet(0)" class="on">关</button>
-    <button data-s="15" onclick="sleepSet(15)">15分</button>
-    <button data-s="30" onclick="sleepSet(30)">30分</button>
-    <button data-s="60" onclick="sleepSet(60)">60分</button>
-    <button data-s="90" onclick="sleepSet(90)">90分</button>
+    <input id="sleepin" type="number" min="1" max="600" inputmode="numeric" placeholder="分钟">
+    <button class="ok" onclick="sleepSet()">确定</button>
+    <button class="off" onclick="sleepSet(0)">取消</button>
     <span class="left" id="sleepleft"></span>
   </div>
 </div>
 
 <div class="card">
   <div class="lyrhead"><h2>歌词</h2>
-    <button class="btn ghost mini" id="lyrtog" onclick="lyrToggle()">隐藏</button></div>
+    <span>
+      <button class="btn ghost mini" id="lyrmode" onclick="lyrMode()">自动</button>
+      <button class="btn ghost mini" onclick="lyrToggle()">隐藏</button>
+    </span></div>
   <div class="lyr" id="lyr"><div class="lyrline">播放后自动加载歌词</div></div>
 </div>
 
@@ -1664,11 +1814,12 @@ function hms(v){const p=(v||'0:0').split(':').map(Number);return p.length===3?p[
 function fm(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
 function render(){
   if(SWIPING)return;            // 手指正在滑动时不要重建 DOM
-  document.getElementById('dev').textContent=(S.devmodel?S.devmodel+' · ':'')+(S.devname||S.device||'未连接');
+  const nm=S.devname||S.device||'未连接';
+  document.getElementById('dev').textContent=
+    '设备 '+(S.devmodel?S.devmodel+' ':'')+nm
+    +(S.host?'　本机 '+S.host:'')+(S.devip?'　音箱 '+S.devip:'');
   const sl=S.sleep_left||0;
   document.getElementById('sleepleft').textContent=sl>0?('剩余 '+fm(sl)):'';
-  document.querySelectorAll('.sleep button').forEach(
-    b=>b.classList.toggle('on',(+b.dataset.s||0)===(S.sleep_min||0)));
   const c=S.cur;
   document.getElementById('nowt').textContent=c?c.title:'未播放';
   document.getElementById('nowp').textContent=S.playing?'播放中':(S.paused?'已暂停':'已停止');
@@ -1722,10 +1873,44 @@ function renderList(){
 }
 
 /* ---------- 定时停止 ---------- */
-function sleepSet(m){api('/api/sleep',{min:m}).then(()=>load())}
+function sleepSet(m){
+  if(m===undefined){
+    const el=document.getElementById('sleepin');
+    m=parseInt((el&&el.value)||'0',10)||0;
+  }
+  m=Math.max(0,Math.min(600,m));
+  api('/api/sleep',{min:m}).then(()=>{
+    const el=document.getElementById('sleepin');
+    if(el)el.value='';
+    load();
+  });
+}
+
+/* ---------- 进度条拖动跳转 ---------- */
+let BARDRAG=false;
+function bindBar(){
+  const w=document.getElementById('barwrap');
+  if(!w)return;
+  const go=e=>{
+    const r=w.getBoundingClientRect();
+    const ratio=Math.max(0,Math.min(1,(e.clientX-r.left)/(r.width||1)));
+    const total=hms(S.dur);
+    if(total>0)api('/api/seek',{sec:Math.round(ratio*total)}).then(()=>load());
+  };
+  w.addEventListener('pointerdown',e=>{BARDRAG=true;go(e)});
+  w.addEventListener('pointermove',e=>{if(BARDRAG)go(e)});
+  window.addEventListener('pointerup',()=>{BARDRAG=false});
+  window.addEventListener('pointercancel',()=>{BARDRAG=false});
+}
 
 /* ---------- 歌词 ---------- */
-let LYR=[], LYKEY='', LYRBOX_HIDE=false;
+let LYR=[], LYKEY='', LYRBOX_HIDE=false, LYRAUTO=true;
+function lyrMode(){
+  LYRAUTO=!LYRAUTO;
+  const b=document.getElementById('lyrmode');
+  if(b){b.textContent=LYRAUTO?'自动':'手动';b.classList.toggle('on',!LYRAUTO)}
+  if(LYRAUTO)tickLyr(true);
+}
 function lyrToggle(){
   LYRBOX_HIDE=!LYRBOX_HIDE;
   document.getElementById('lyr').classList.toggle('hide',LYRBOX_HIDE);
@@ -1734,12 +1919,12 @@ function lyrToggle(){
 function loadLyric(){
   const c=S.cur;
   if(!c||!c.bvid){LYR=[];LYKEY='';return}
-  const key=c.bvid+':'+(c.cid||0);
+  const key=(c.netid?('ne:'+c.netid):(c.bvid+':'+(c.cid||0)));
   if(key===LYKEY)return;
   LYKEY=key; LYR=[];
   document.getElementById('lyr').innerHTML='<div class="lyrline">找歌词中…</div>';
-  fetch('/api/lyric?bvid='+encodeURIComponent(c.bvid)+'&cid='+(c.cid||0)
-    +'&title='+encodeURIComponent(c.title||''))
+  fetch('/api/lyric?bvid='+encodeURIComponent(c.bvid||'')+'&cid='+(c.cid||0)
+    +'&netid='+encodeURIComponent(c.netid||'')+'&title='+encodeURIComponent(c.title||''))
     .then(r=>r.json()).then(r=>{LYR=r.lines||[];paintLyr()}).catch(()=>{});
 }
 function paintLyr(){
@@ -1748,13 +1933,21 @@ function paintLyr(){
     box.innerHTML='<div class="lyrline">'+(LYKEY?'没找到这首歌的歌词':'播放后自动加载歌词')+'</div>';
     return;
   }
-  box.innerHTML=LYR.map(l=>'<div class="lyrline">'+(l[1]||'·')+'</div>').join('');
+  box.innerHTML=LYR.map(l=>'<div class="lyrline" data-t="'+l[0]+'">'+(l[1]||'·')+'</div>').join('');
+  if(box.querySelectorAll){
+    box.querySelectorAll('.lyrline').forEach(d=>{
+      d.onclick=()=>{
+        const t=parseFloat(d.dataset.t)||0;
+        api('/api/seek',{sec:Math.round(t)}).then(()=>load());
+      };
+    });
+  }
   box.dataset.cur='';
   tickLyr(true);
 }
 function tickLyr(force){
   const box=document.getElementById('lyr');
-  if(!LYR.length)return;
+  if(!LYR.length||(!LYRAUTO&&!force))return;
   const t=hms(S.pos);
   let k=-1;
   for(let i=0;i<LYR.length;i++){if(LYR[i][0]<=t)k=i;else break}
@@ -1859,7 +2052,7 @@ rail.addEventListener('pointerup',padEnd);
 rail.addEventListener('pointercancel',padEnd);
 rail.addEventListener('pointerleave',padEnd);
 
-load();setInterval(load,2000);
+bindBar();load();setInterval(load,2000);
 </script></body></html>
 """
 
