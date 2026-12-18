@@ -1,0 +1,1893 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+DLNA 音乐中控（原 ZUK 音乐中控）
+- 待播放 / 收藏 + 各自回收站（四列表）
+- 音量、播放模式、定时停止、歌词
+- B站 扫码 / 粘贴 Cookie 登录 -> 高音质
+纯标准库，无第三方依赖。
+"""
+import http.server, urllib.request, urllib.parse, urllib.error
+import http.cookiejar
+import json, os, re, sys, time, threading, socket, random, hashlib
+
+BASE = os.environ.get("DLNA_HOME") or os.path.dirname(os.path.abspath(__file__))
+CACHE = os.path.join(BASE, "cache")
+DATA = os.path.join(BASE, "data.json")
+DEVCACHE = os.path.join(BASE, "device.json")
+AUTH = os.path.join(BASE, "auth.json")
+QRJS = os.path.join(BASE, "qrcode.js")
+CONFIG = os.path.join(BASE, "config.json")
+
+
+def load_config():
+    """可选配置：device_ip 手动指定投放设备，device_name 名称提示，port 端口"""
+    try:
+        with open(CONFIG, "r", encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+CFG = load_config()
+PORT = int(os.environ.get("DLNA_PORT") or CFG.get("port") or 18085)
+UA_PC = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+UA_MOBILE = ("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+
+os.makedirs(CACHE, exist_ok=True)
+LOCK = threading.RLock()
+
+ENG = {
+    "queue": [],
+    "favs": [],
+    "qtrash": [],
+    "ftrash": [],
+    "index": -1,
+    "mode": "list",          # list | single | shuffle | once
+    "playing": False,
+    "paused": False,
+    "cur_pos": "00:00:00",
+    "cur_dur": 0,
+    "volume": None,
+    "msg": "",
+    "device": "",
+    "uname": "",
+    "quality": "auto",       # auto | high | std
+}
+
+AUTHD = {"SESSDATA": "", "bili_jct": "", "DedeUserID": ""}
+QR = {"key": "", "ts": 0}
+
+
+# ---------------------------------------------------------------- 持久化
+def load():
+    try:
+        with open(DATA, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        ENG["queue"] = d.get("queue") or d.get("items") or []
+        ENG["favs"] = d.get("favs") or []
+        ENG["qtrash"] = d.get("qtrash") or []
+        ENG["ftrash"] = d.get("ftrash") or []
+        ENG["mode"] = d.get("mode", "list")
+        ENG["index"] = d.get("index", -1)
+        ENG["quality"] = d.get("quality", "auto")
+    except Exception:
+        pass
+    try:
+        with open(AUTH, "r", encoding="utf-8") as f:
+            AUTHD.update(json.load(f))
+    except Exception:
+        pass
+
+
+def save():
+    with LOCK:
+        d = {"queue": ENG["queue"], "favs": ENG["favs"],
+             "qtrash": ENG["qtrash"], "ftrash": ENG["ftrash"],
+             "mode": ENG["mode"], "index": ENG["index"], "quality": ENG["quality"]}
+        tmp = DATA + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, DATA)
+
+
+def save_auth():
+    try:
+        with open(AUTH, "w", encoding="utf-8") as f:
+            json.dump(AUTHD, f, ensure_ascii=False)
+        os.chmod(AUTH, 0o600)
+    except Exception:
+        pass
+
+
+def clear_cache():
+    try:
+        for fn in os.listdir(CACHE):
+            if fn.endswith(".mp4") or fn.endswith(".part"):
+                try:
+                    os.remove(os.path.join(CACHE, fn))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 回收站
+def _keep_index():
+    """列表增删后，让 index 仍然指向原来那首歌（按 id 而不是按位置）"""
+    try:
+        idx = ENG["index"]
+        cur = ENG["queue"][idx] if 0 <= idx < len(ENG["queue"]) else None
+        if cur:
+            ENG["index"] = next(n for n, x in enumerate(ENG["queue"]) if x["id"] == cur["id"])
+        elif ENG["queue"]:
+            ENG["index"] = min(max(idx, 0), len(ENG["queue"]) - 1)
+        else:
+            ENG["index"] = -1
+    except Exception:
+        ENG["index"] = -1
+
+
+def body_ids(body):
+    v = body.get("ids")
+    if isinstance(v, list) and v:
+        try:
+            return [int(x) for x in v]
+        except Exception:
+            return []
+    i = body.get("id")
+    try:
+        return [int(i)] if i not in (None, "") else []
+    except Exception:
+        return []
+
+
+def move_to_trash(listname, ids):
+    src, dst = ("queue", "qtrash") if listname == "queue" else ("favs", "ftrash")
+    ids = set(ids)
+    if not ids:
+        return 0
+    with LOCK:
+        moved = [x for x in ENG[src] if x["id"] in ids]
+        ENG[src] = [x for x in ENG[src] if x["id"] not in ids]
+        ENG[dst] = moved + ENG[dst]
+        if src == "queue":
+            _keep_index()
+    save()
+    return len(moved)
+
+
+def trash_restore(listname, ids):
+    src, dst = ("queue", "qtrash") if listname == "queue" else ("favs", "ftrash")
+    ids = set(ids)
+    n = 0
+    with LOCK:
+        back = []
+        for x in ENG[dst]:
+            if x["id"] in ids and not any(y["bvid"] == x["bvid"] and y["cid"] == x["cid"] for y in ENG[src]):
+                back.append(x); n += 1
+        ENG[dst] = [x for x in ENG[dst] if not any(y["id"] == x["id"] for y in back)]
+        ENG[src] = back + ENG[src]
+        if src == "queue" and ENG["index"] < 0 and ENG["queue"]:
+            ENG["index"] = 0
+    save()
+    return n
+
+
+def trash_purge(listname, ids=None):
+    dst = "qtrash" if listname == "queue" else "ftrash"
+    with LOCK:
+        if ids:
+            ids = set(ids)
+            n = len([x for x in ENG[dst] if x["id"] in ids])
+            ENG[dst] = [x for x in ENG[dst] if x["id"] not in ids]
+        else:
+            n = len(ENG[dst]); ENG[dst] = []
+    save()
+    return n
+
+
+def cookie_header():
+    parts = []
+    for k in ("SESSDATA", "bili_jct", "DedeUserID"):
+        if AUTHD.get(k):
+            parts.append("%s=%s" % (k, AUTHD[k]))
+    return "; ".join(parts)
+
+
+def logged_in():
+    return bool(AUTHD.get("SESSDATA"))
+
+
+# ---------------------------------------------------------------- HTTP 基础
+def http_get(url, referer="https://www.bilibili.com", ua=UA_PC, timeout=15, with_cookie=False):
+    h = {"User-Agent": ua, "Referer": referer}
+    if with_cookie:
+        ck = cookie_header()
+        if ck:
+            h["Cookie"] = ck
+    r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout)
+    return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def resolve_input(text):
+    t = text.strip()
+    m = re.search(r"(BV[0-9A-Za-z]{10})", t)
+    if m:
+        return ("bvid", m.group(1))
+    m = re.search(r"b23\.tv/([0-9A-Za-z]+)", t)
+    if m:
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(
+                "https://b23.tv/" + m.group(1), headers={"User-Agent": UA_MOBILE}), timeout=15)
+            m2 = re.search(r"(BV[0-9A-Za-z]{10})", r.geturl())
+            if m2:
+                return ("bvid", m2.group(1))
+        except Exception:
+            pass
+    m = re.search(r"av(\d+)", t, re.I)
+    if m:
+        return ("aid", m.group(1))
+    return (None, None)
+
+
+def video_meta(bv=None, aid=None):
+    q = ("bvid=%s" % bv) if bv else ("aid=%s" % aid)
+    d = http_get("https://api.bilibili.com/x/web-interface/view?" + q, with_cookie=True)
+    return d.get("data") or {}
+
+
+def pagelist(bv=None, aid=None):
+    q = ("bvid=%s" % bv) if bv else ("aid=%s" % aid)
+    d = http_get("https://api.bilibili.com/x/player/pagelist?" + q)
+    return d.get("data") or []
+
+
+# ---------------------------------------------------------------- 取流
+def stream_candidates(item):
+    """返回 [(url, kind, bw)]，按优先级：高码率mp4(已验证容器) → dash音频 → 标准mp4 → html5"""
+    bv, cid = item["bvid"], item["cid"]
+    out = []
+    # 1) 高码率 mp4（登录后 qn=80；与已验证可播容器一致）
+    if logged_in():
+        try:
+            d = http_get("https://api.bilibili.com/x/player/playurl?bvid=%s&cid=%s&qn=80"
+                         "&fnval=0&fourk=1&high_quality=1" % (bv, cid), with_cookie=True)
+            du = (d.get("data") or {}).get("durl") or []
+            if du:
+                out.append((du[0]["url"], "mp4", 0))
+        except Exception:
+            pass
+    # 2) dash 音频轨（码率最高，容器为 fMP4 音频）
+    if logged_in():
+        try:
+            d = http_get("https://api.bilibili.com/x/player/playurl?bvid=%s&cid=%s"
+                         "&fnval=4048&fourk=1&qn=127" % (bv, cid), with_cookie=True)
+            dash = (d.get("data") or {}).get("dash") or {}
+            best = None
+            for a in (dash.get("audio") or []):
+                if not best or a.get("bandwidth", 0) > best.get("bandwidth", 0):
+                    best = a
+            if best:
+                u = best.get("baseUrl") or best.get("base_url")
+                if u:
+                    out.append((u, "m4s", best.get("bandwidth", 0)))
+        except Exception:
+            pass
+    # 3) 标准 mp4
+    try:
+        d = http_get("https://api.bilibili.com/x/player/playurl?bvid=%s&cid=%s&qn=16"
+                     "&fnval=0&high_quality=1" % (bv, cid), with_cookie=True)
+        du = (d.get("data") or {}).get("durl") or []
+        if du:
+            out.append((du[0]["url"], "mp4", 0))
+    except Exception:
+        pass
+    # 4) 匿名兜底
+    if not out:
+        d = http_get("https://api.bilibili.com/x/player/playurl?bvid=%s&cid=%s&qn=16"
+                     "&fnval=0&platform=html5&high_quality=1" % (bv, cid))
+        du = (d.get("data") or {}).get("durl") or []
+        if du:
+            out.append((du[0]["url"], "mp4", 0))
+    return out
+
+
+def cache_path(item):
+    h = hashlib.md5(("%s_%s_%s_%d" % (item["bvid"], item["cid"], ENG.get("quality"),
+                                      1 if logged_in() else 0)).encode()).hexdigest()[:16]
+    return os.path.join(CACHE, h + ".mp4")   # 统一 mp4 扩展，容器内是 audio/mp4
+
+
+def ensure_file(item):
+    p = cache_path(item)
+    if os.path.exists(p) and os.path.getsize(p) > 10240:
+        return p
+    last = None
+    for url, kind, bw in stream_candidates(item):
+        tmp = p + ".part"
+        try:
+            h = {"User-Agent": UA_PC, "Referer": "https://www.bilibili.com"}
+            ck = cookie_header()
+            if ck:
+                h["Cookie"] = ck
+            r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
+            with open(tmp, "wb") as f:
+                while True:
+                    c = r.read(131072)
+                    if not c:
+                        break
+                    f.write(c)
+            if os.path.getsize(tmp) < 40960:
+                os.remove(tmp)
+                last = "文件过小(%d)" % os.path.getsize(tmp)
+                continue
+            os.replace(tmp, p)
+            return p
+        except Exception as e:
+            last = str(e)
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+    raise RuntimeError("下载失败：%s" % (last or "无可用线路"))
+
+
+# ---------------------------------------------------------------- 设备发现（DLNA）
+DEV = {"ip": None, "name": ""}
+
+
+def _load_dev():
+    try:
+        with open(DEVCACHE, "r", encoding="utf-8") as f:
+            DEV.update(json.load(f))
+    except Exception:
+        pass
+
+
+def _save_dev():
+    try:
+        with open(DEVCACHE, "w", encoding="utf-8") as f:
+            json.dump(DEV, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def ssdp_find(timeout=3.0):
+    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+           'MAN: "ssdp:discover"\r\nMX: 2\r\n'
+           "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n").encode()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+    s.settimeout(timeout)
+    try:
+        s.sendto(msg, ("239.255.255.250", 1900))
+    except Exception:
+        return []
+    seen, out = set(), []
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            data, addr = s.recvfrom(4096)
+        except Exception:
+            break
+        if addr[0] in seen:
+            continue
+        loc = None
+        for line in data.decode("utf-8", "replace").split("\r\n"):
+            if line.lower().startswith("location:"):
+                loc = line.split(":", 1)[1].strip()
+        if not loc:
+            continue
+        seen.add(addr[0])
+        try:
+            desc = urllib.request.urlopen(loc, timeout=3).read().decode("utf-8", "replace")
+            fn = re.search(r"<friendlyName>(.*?)</friendlyName>", desc)
+            mn = re.search(r"<modelName>(.*?)</modelName>", desc)
+            out.append((addr[0], fn.group(1) if fn else "?", mn.group(1) if mn else ""))
+        except Exception:
+            out.append((addr[0], "?", ""))
+    s.close()
+    return out
+
+
+# ------------------------------------------------ 歌词（lrclib 优先，网易云兜底）
+LYRICFILE = os.path.join(BASE, "lyric.json")
+
+
+def _lyric_load():
+    try:
+        with open(LYRICFILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _lyric_save(d):
+    try:
+        if len(d) > 400:
+            for k in list(d.keys())[:len(d) - 400]:
+                d.pop(k, None)
+        with open(LYRICFILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _split_title(raw):
+    """B站标题 -> (歌名, 歌手或空)"""
+    t = raw or ""
+    t = re.sub(r"^[\s\d０-９]{1,3}[\.、,\s]+", "", t)          # 去掉 "001. "
+    t = re.sub(r"[（(【\[].*?[）)】\]]", " ", t)                  # 去掉括号内容
+    noise = r"(4K|8K|1080P|720P|MV|Official|官方|高清|完整版|无损|动态歌词|歌词版|字幕版|HQ|HiRes|高音质|原唱|翻唱|纯音乐|伴奏)"
+    t = re.sub(noise, " ", t, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip(" -_|·")
+    for sep in (" - ", "－", "–", "—", "|"):
+        if sep in t:
+            a, b = t.split(sep, 1)
+            if a.strip() and b.strip():
+                return a.strip(), b.strip()
+    return t.strip(), ""
+
+
+def _lrc_parse(text):
+    """LRC / 纯文本 -> [[秒, 行]]"""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.findall(r"\[(\d{1,2}):(\d{1,2})(?:[\.:](\d{1,3}))?\]", line)
+        body = re.sub(r"\[\d{1,2}:\d{1,2}(?:[\.:]\d{1,3})?\]", "", line).strip()
+        if not m:
+            continue
+        if not body:
+            continue
+        for mm, ss, ms in m:
+            sec = int(mm) * 60 + int(ss) + (int((ms or "0").ljust(3, "0")) / 1000.0)
+            out.append([round(sec, 2), body])
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _http_json(url, timeout=12, headers=None):
+    h = {"User-Agent": UA_PC, "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h)
+    return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
+
+
+def lyric_get(bvid, cid, title):
+    key = "%s:%s" % (bvid or "", cid or "0")
+    db = _lyric_load()
+    if key in db:
+        r = dict(db[key])
+        r["ok"] = True
+        r["cached"] = True
+        return r
+    name, artist = _split_title(title)
+    res = {"ok": False, "lines": [], "source": "", "name": name, "artist": artist}
+    # 1) lrclib（开源库，免密钥）
+    tries = []
+    if name and artist:
+        tries.append({"track_name": name, "artist_name": artist})
+        tries.append({"q": "%s %s" % (name, artist)})
+    if name:
+        tries.append({"track_name": name})
+        tries.append({"q": name})
+    for qs in tries:
+        try:
+            u = "https://lrclib.net/api/search?" + urllib.parse.urlencode(qs)
+            for hit in _http_json(u)[:5]:
+                lrc = hit.get("syncedLyrics") or ""
+                lines = _lrc_parse(lrc)
+                if lines:
+                    res.update(ok=True, lines=lines, source="lrclib",
+                               name=hit.get("trackName") or name,
+                               artist=hit.get("artistName") or artist)
+                    break
+        except Exception:
+            pass
+        if res["ok"]:
+            break
+    # 2) 网易云兜底
+    if not res["ok"] and name:
+        try:
+            q = urllib.parse.quote("%s %s" % (name, artist))
+            s = _http_json("https://music.163.com/api/search/get/web?s=%s&type=1&limit=5" % q,
+                           headers={"Referer": "https://music.163.com/"})
+            for song in (s.get("result") or {}).get("songs") or []:
+                sid = song.get("id")
+                d = _http_json("https://music.163.com/api/song/lyric?os=pc&id=%s&lv=-1&kv=-1&tv=-1" % sid,
+                               headers={"Referer": "https://music.163.com/"})
+                lines = _lrc_parse((d.get("lrc") or {}).get("lyric") or "")
+                if lines:
+                    res.update(ok=True, lines=lines, source="netease",
+                               name=song.get("name") or name, artist=artist)
+                    break
+        except Exception:
+            pass
+    if res["ok"]:
+        db[key] = {"lines": res["lines"], "source": res["source"],
+                   "name": res["name"], "artist": res["artist"]}
+        _lyric_save(db)
+    return res
+
+
+def discover(force=False):
+    """找可投放的 DLNA 渲染器：手动配置优先，否则 SSDP 嗅探"""
+    if DEV["ip"] and not force:
+        return DEV["ip"]
+    if CFG.get("device_ip") and not force:
+        DEV["ip"] = CFG["device_ip"]
+        DEV["name"] = CFG.get("device_name") or CFG["device_ip"]
+        ENG["device"] = "%s (%s)" % (DEV["name"], DEV["ip"])
+        return DEV["ip"]
+    cands = ssdp_find()
+    pick = None
+    want = (CFG.get("device_name") or "").lower()
+    if want:
+        for c in cands:
+            if want in (c[1] or "").lower():
+                pick = c
+                break
+    if not pick:
+        for c in cands:                     # 认识的名字优先，其余直接取第一个
+            nm = (c[1] or "").lower()
+            if "小爱" in c[1] or "xiaoai" in nm or "speaker" in nm or "sound" in nm:
+                pick = c
+                break
+    if not pick and cands:
+        pick = cands[0]
+    if pick:
+        DEV["ip"], DEV["name"] = pick[0], pick[1]
+        try:
+            DEV["model"] = pick[2]
+        except Exception:
+            pass
+        _save_dev()
+        ENG["device"] = "%s (%s)" % (pick[1], pick[0])
+        return DEV["ip"]
+    raise RuntimeError("没找到可投放的 DLNA 设备")
+
+
+def soap(action, body="", sid="AVTransport", to=8):
+    ip = discover()
+    mt = "urn:schemas-upnp-org:service:%s:1" % sid
+    xml = ('<?xml version="1.0"?><s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
+           'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%s xmlns:u="%s">%s</u:%s>'
+           '</s:Body></s:Envelope>' % (action, mt, body, action))
+    req = urllib.request.Request("http://%s:9999/%s/control" % (ip, sid), data=xml.encode("utf-8"),
+                                 headers={"Content-Type": 'text/xml; charset="utf-8"',
+                                          "SOAPAction": '"%s#%s"' % (mt, action)})
+    try:
+        return urllib.request.urlopen(req, timeout=to).read().decode("utf-8", "replace")
+    except urllib.error.URLError:
+        DEV["ip"] = None
+        raise
+
+
+def get_volume():
+    try:
+        r = soap("GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+                 sid="RenderingControl")
+        m = re.search(r"<CurrentVolume>(\d+)</CurrentVolume>", r)
+        if m:
+            ENG["volume"] = int(m.group(1))
+            return ENG["volume"]
+    except Exception:
+        pass
+    return ENG["volume"]
+
+
+def set_volume(v):
+    v = max(0, min(100, int(v)))
+    soap("SetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>"
+                      "<DesiredVolume>%d</DesiredVolume>" % v, sid="RenderingControl")
+    ENG["volume"] = v
+    return v
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("223.5.5.5", 80))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def xml_esc(s):
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+             .replace('"', "&quot;").replace("'", "&apos;"))
+
+
+def media_url(item):
+    return "http://%s:%d/f/%s" % (local_ip(), PORT, os.path.basename(cache_path(item)))
+
+
+def play_item(item):
+    ensure_file(item)
+    url = media_url(item)
+    didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+            '<item id="1" parentID="0" restricted="1"><dc:title>%s</dc:title>'
+            '<upnp:class>object.item.audioItem.musicTrack</upnp:class>'
+            '<res protocolInfo="http-get:*:audio/mp4:*">%s</res></item></DIDL-Lite>'
+            % (xml_esc(item["title"]), xml_esc(url)))
+    soap("Stop", "<InstanceID>0</InstanceID>")
+    soap("SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI>%s</CurrentURI>"
+         "<CurrentURIMetaData>%s</CurrentURIMetaData>" % (xml_esc(url), xml_esc(didl)))
+    soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+
+
+def get_pos():
+    r = soap("GetPositionInfo", "<InstanceID>0</InstanceID>")
+    rel = re.search(r"<RelTime>(.*?)</RelTime>", r)
+    dur = re.search(r"<TrackDuration>(.*?)</TrackDuration>", r)
+    return (rel.group(1) if rel else "", dur.group(1) if dur else "")
+
+
+def get_state_remote():
+    r = soap("GetTransportInfo", "<InstanceID>0</InstanceID>")
+    m = re.search(r"<CurrentTransportState>(.*?)</CurrentTransportState>", r)
+    return m.group(1) if m else "?"
+
+
+def hms2s(v):
+    try:
+        p = [int(x) for x in v.split(":")]
+        return p[0] * 3600 + p[1] * 60 + p[2]
+    except Exception:
+        return 0
+
+
+def fmt(s):
+    s = int(max(0, s))
+    return "%d:%02d" % (s // 60, s % 60)
+
+
+def gc_cache(keep=14):
+    with LOCK:
+        items = list(ENG["queue"]) + list(ENG["favs"])
+    keep_names = {os.path.basename(cache_path(it)) for it in items}
+    try:
+        for fn in os.listdir(CACHE):
+            if fn.endswith(".mp4") or fn.endswith(".part"):
+                if fn not in keep_names:
+                    try:
+                        os.remove(os.path.join(CACHE, fn))
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 扫码登录
+def login_start():
+    d = http_get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
+                 "?source=main-fe-site-header")
+    if d.get("code") != 0:
+        raise RuntimeError("生成二维码失败：%s" % d.get("message"))
+    QR["key"] = d["data"]["qrcode_key"]
+    QR["ts"] = time.time()
+    return {"url": d["data"]["url"], "key": QR["key"]}
+
+
+def login_poll(key):
+    cj = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    url = ("https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+           "?qrcode_key=%s&source=main-fe-site-header" % urllib.parse.quote(key))
+    r = op.open(urllib.request.Request(url, headers={
+        "User-Agent": UA_PC, "Referer": "https://www.bilibili.com/"}), timeout=15)
+    d = json.loads(r.read().decode("utf-8", "replace"))
+    data = d.get("data") or {}
+    code = data.get("code")
+    if code == 0:
+        got = {}
+        for c in cj:
+            if c.name in ("SESSDATA", "bili_jct", "DedeUserID"):
+                got[c.name] = c.value
+        if not got.get("SESSDATA"):
+            # 从 Set-Cookie 原始头里再抠一次
+            for raw in r.headers.get_all("Set-Cookie") or []:
+                m = re.search(r"SESSDATA=([^;]+)", raw)
+                if m:
+                    got["SESSDATA"] = urllib.parse.unquote(m.group(1))
+                for k in ("bili_jct", "DedeUserID"):
+                    m2 = re.search(k + r"=([^;]+)", raw)
+                    if m2:
+                        got[k] = m2.group(1)
+        if got.get("SESSDATA"):
+            AUTHD.update(got)
+            save_auth()
+            for fn in os.listdir(CACHE):
+                if fn.endswith(".mp4") or fn.endswith(".part"):
+                    try:
+                        os.remove(os.path.join(CACHE, fn))
+                    except Exception:
+                        pass
+            try:
+                nav = http_get("https://api.bilibili.com/x/web-interface/nav", with_cookie=True)
+                ENG["uname"] = (nav.get("data") or {}).get("uname") or "已登录"
+            except Exception:
+                ENG["uname"] = "已登录"
+            return {"ok": True, "uname": ENG["uname"]}
+        return {"ok": False, "code": -1, "msg": "登录成功但没拿到 Cookie"}
+    msgmap = {86101: "等待扫码", 86090: "已扫码，请在手机上确认", 86038: "二维码已过期"}
+    return {"ok": False, "code": code, "msg": msgmap.get(code, "状态 %s" % code)}
+
+
+# ---------------------------------------------------------------- 引擎
+class Engine(threading.Thread):
+    daemon = True
+
+    def __init__(self):
+        super().__init__()
+        self.cmds = []
+        self.cv = threading.Condition()
+        self.started_at = 0.0
+
+    def push(self, name, **kw):
+        with self.cv:
+            self.cmds.append((name, kw))
+            self.cv.notify()
+
+    def run(self):
+        while True:
+            with self.cv:
+                if not self.cmds:
+                    self.cv.wait(1.0)
+                batch, self.cmds = self.cmds, []
+            for name, kw in batch:
+                try:
+                    getattr(self, "do_" + name)(**kw)
+                except Exception as e:
+                    ENG["msg"] = "出错：%s" % e
+            if ENG["playing"]:
+                try:
+                    self.monitor()
+                except Exception as e:
+                    ENG["msg"] = "监控异常：%s" % e
+
+    def do_play_index(self, index=None):
+        with LOCK:
+            if index is None:
+                index = ENG["index"]
+            if not ENG["queue"]:
+                ENG["msg"] = "待播放歌单是空的"
+                return
+            index = max(0, min(len(ENG["queue"]) - 1, index))
+            ENG["index"] = index
+            item = dict(ENG["queue"][index])
+        ENG["msg"] = "正在准备：%s" % item["title"]
+        ENG["playing"] = False
+        try:
+            play_item(item)
+        except Exception as e:
+            ENG["msg"] = "推送失败：%s" % e
+            return
+        ENG["playing"] = True
+        ENG["paused"] = False
+        self.started_at = time.time()
+        ENG["cur_pos"] = "00:00:00"
+        ENG["cur_dur"] = item.get("dur", 0)
+        ENG["msg"] = ""
+        save()
+        self.do_prefetch()
+        try:
+            gc_cache()
+        except Exception:
+            pass
+
+    def do_next(self):
+        with LOCK:
+            if not ENG["queue"]:
+                return
+            idx, mode, n = ENG["index"], ENG["mode"], len(ENG["queue"])
+            if mode == "single":
+                nxt = idx
+            elif mode == "shuffle":
+                nxt = random.randrange(n) if n > 1 else idx
+            else:
+                nxt = idx + 1
+                if nxt >= n:
+                    if mode == "once":
+                        ENG["playing"] = False
+                        ENG["msg"] = "歌单播完了"
+                        return
+                    nxt = 0
+        self.do_play_index(index=nxt)
+
+    def do_prev(self):
+        with LOCK:
+            if not ENG["queue"]:
+                return
+            nxt = ENG["index"] - 1
+            if nxt < 0:
+                nxt = len(ENG["queue"]) - 1
+        self.do_play_index(index=nxt)
+
+    def do_pause(self):
+        try:
+            soap("Pause", "<InstanceID>0</InstanceID>")
+        except Exception as e:
+            ENG["msg"] = "暂停失败：%s" % e
+        ENG["playing"] = False
+        ENG["paused"] = True
+
+    def do_resume(self):
+        try:
+            soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        except Exception as e:
+            ENG["msg"] = "继续失败：%s" % e
+            return
+        self.started_at = time.time() - hms2s(ENG["cur_pos"])
+        ENG["playing"] = True
+        ENG["paused"] = False
+
+    def do_stop(self):
+        ENG["playing"] = False
+        ENG["paused"] = False
+        try:
+            soap("Stop", "<InstanceID>0</InstanceID>")
+        except Exception:
+            pass
+        ENG["msg"] = "已停止"
+
+    def do_prefetch(self):
+        with LOCK:
+            if len(ENG["queue"]) < 2:
+                return
+            idx, n = ENG["index"], len(ENG["queue"])
+            nxt = idx + 1 if idx + 1 < n else 0
+            item = dict(ENG["queue"][nxt])
+        if os.path.exists(cache_path(item)):
+            return
+
+        def go():
+            try:
+                ensure_file(item)
+            except Exception:
+                pass
+        threading.Thread(target=go, daemon=True).start()
+
+    def monitor(self):
+        with LOCK:
+            if not ENG["queue"] or ENG["index"] < 0:
+                return
+            item = ENG["queue"][ENG["index"]]
+        dur = item.get("dur") or 0
+        elapsed = time.time() - self.started_at
+        pos = int(elapsed)
+        try:
+            rel, d = get_pos()
+            if rel:
+                ENG["cur_pos"] = rel
+                pos = hms2s(rel)
+            if d and hms2s(d) > 0:
+                dur = hms2s(d)
+        except Exception:
+            pass
+        ENG["cur_dur"] = dur
+        su = ENG.get("sleep_until") or 0
+        if su and time.time() >= su:
+            with LOCK:
+                ENG["sleep_until"] = 0
+                ENG["sleep_min"] = 0
+            try:
+                ENGINE.do_pause()
+            except Exception:
+                pass
+            ENG["playing"] = False
+            ENG["paused"] = True
+            ENG["msg"] = "定时停止：已暂停播放"
+            save()
+        if dur > 0 and (pos >= dur - 2 or elapsed >= dur + 4):
+            ENG["playing"] = False
+            self.do_next()
+
+
+# ---------------------------------------------------------------- HTTP
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ZUKMusic/2.0"
+
+    def log_message(self, fmt_, *args):
+        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt_ % args))
+
+    def _send(self, body, ctype, code=200, extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", code,
+                   {"Access-Control-Allow-Origin": "*"})
+
+    def _file(self, path, ctype="audio/mp4"):
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        start, end, code = 0, size - 1, 200
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                if m.group(2):
+                    end = int(m.group(2))
+                if start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                code = 206
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(131072, left))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                left -= len(chunk)
+
+    def _state(self):
+        with LOCK:
+            q = [dict(x) for x in ENG["queue"]]
+            fv = [dict(x) for x in ENG["favs"]]
+            qt = [dict(x) for x in ENG["qtrash"]]
+            ft = [dict(x) for x in ENG["ftrash"]]
+            idx = ENG["index"]
+        cur = q[idx] if 0 <= idx < len(q) else None
+        return {
+            "queue": q, "favs": fv, "qtrash": qt, "ftrash": ft,
+            "index": idx, "mode": ENG["mode"],
+            "playing": ENG["playing"], "paused": ENG["paused"],
+            "pos": ENG["cur_pos"], "dur": fmt(ENG["cur_dur"]) if ENG["cur_dur"] else "0:00",
+            "msg": ENG["msg"], "device": DEV["name"] or ENG["device"],
+            "host": local_ip(), "cur": cur,
+            "devname": (DEV.get("name") or "").strip(),
+            "devmodel": (DEV.get("model") or "").strip(),
+            "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
+            "sleep_min": ENG.get("sleep_min", 0),
+            "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
+            "quality": ENG["quality"],
+        }
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        p = u.path
+        if p in ("/", "/index.html"):
+            self._send(PAGE, "text/html; charset=utf-8")
+            return
+        if p == "/qrcode.js":
+            if os.path.isfile(QRJS):
+                self._file(QRJS, "application/javascript; charset=utf-8")
+            else:
+                self.send_error(404)
+            return
+        if p == "/api/lyric":
+            q = urllib.parse.parse_qs(u.query)
+            try:
+                self._json(lyric_get((q.get("bvid") or [""])[0],
+                                     (q.get("cid") or ["0"])[0],
+                                     (q.get("title") or [""])[0]))
+            except Exception as e:
+                self._json({"ok": False, "lines": [], "error": str(e)})
+            return
+        if p == "/api/state":
+            try:
+                get_volume()
+            except Exception:
+                pass
+            self._json(self._state())
+            return
+        if p == "/api/login/poll":
+            q = urllib.parse.parse_qs(u.query)
+            key = (q.get("key") or [QR["key"]])[0]
+            try:
+                self._json(login_poll(key))
+            except Exception as e:
+                self._json({"ok": False, "msg": "轮询失败：%s" % e})
+            return
+        if p.startswith("/f/"):
+            self._file(os.path.join(CACHE, os.path.basename(p[3:])), "audio/mp4")
+            return
+        if p == "/api/device":
+            self._json({"cands": [{"ip": c[0], "name": c[1]} for c in ssdp_find(2.5)]})
+            return
+        self.send_error(404)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+        p = u.path
+        try:
+            if p == "/api/auth/import":
+                got = {k: (body.get(k) or "") for k in ("SESSDATA", "bili_jct", "DedeUserID")}
+                if not got.get("SESSDATA"):
+                    self._json({"ok": False, "error": "缺 SESSDATA"}); return
+                AUTHD.update(got)
+                save_auth()
+                clear_cache()
+                try:
+                    nav = http_get("https://api.bilibili.com/x/web-interface/nav", with_cookie=True)
+                    d = nav.get("data") or {}
+                    if d.get("isLogin"):
+                        ENG["uname"] = d.get("uname") or "已登录"
+                        self._json({"ok": True, "uname": ENG["uname"]})
+                    else:
+                        self._json({"ok": False, "error": "Cookie 无效或已过期"})
+                except Exception as e:
+                    self._json({"ok": False, "error": "校验失败：%s" % e})
+                return
+            if p == "/api/auth/paste":
+                txt = (body.get("text") or "").strip()
+                if not txt:
+                    self._json({"ok": False, "error": "内容是空的"}); return
+                got = {}
+                for k in ("SESSDATA", "bili_jct", "DedeUserID"):
+                    m = re.search(k + r'\s*[=:]\s*"?([^";\s&]+)', txt)
+                    if m:
+                        got[k] = m.group(1).strip()
+                if not got.get("SESSDATA"):
+                    # 只贴了一个裸值
+                    if "=" not in txt and ";" not in txt:
+                        got["SESSDATA"] = txt.strip()
+                    else:
+                        self._json({"ok": False, "error": "没找到 SESSDATA"}); return
+                ok_uname = None
+                for variant in (got["SESSDATA"], urllib.parse.quote(got["SESSDATA"], safe="")):
+                    saved = dict(got)
+                    saved["SESSDATA"] = variant
+                    AUTHD.update(saved)
+                    try:
+                        nav = http_get("https://api.bilibili.com/x/web-interface/nav", with_cookie=True)
+                        d = nav.get("data") or {}
+                        if d.get("isLogin"):
+                            ok_uname = d.get("uname") or "已登录"
+                            got["SESSDATA"] = variant
+                            break
+                    except Exception:
+                        pass
+                if not ok_uname:
+                    AUTHD.update({"SESSDATA": "", "bili_jct": "", "DedeUserID": ""})
+                    save_auth()
+                    self._json({"ok": False, "error": "Cookie 无效或已过期，请重新复制"}); return
+                AUTHD.update(got); save_auth(); clear_cache()
+                ENG["uname"] = ok_uname
+                self._json({"ok": True, "uname": ok_uname})
+                return
+            if p == "/api/add":
+                self._json(add_from_text(body.get("text", ""), body.get("target", "queue")))
+                return
+            if p in ("/api/queue/remove", "/api/favs/remove"):
+                ln = "queue" if p.startswith("/api/queue") else "favs"
+                n = move_to_trash(ln, body_ids(body))
+                self._json({"ok": True, "moved": n,
+                            "trash": len(ENG["qtrash"] if ln == "queue" else ENG["ftrash"])})
+                return
+            if p == "/api/trash/restore":
+                n = trash_restore(body.get("list") or "queue", body_ids(body))
+                self._json({"ok": True, "restored": n}); return
+            if p == "/api/trash/purge":
+                ln = body.get("list") or "queue"
+                ids = body_ids(body)
+                n = trash_purge(ln, ids if ids else None)
+                self._json({"ok": True, "purged": n}); return
+            if p == "/api/bulk":
+                ln = body.get("list") or "queue"
+                act = body.get("action")
+                ids = set(body_ids(body))
+                n = 0
+                if act == "fav" and ln == "queue":
+                    with LOCK:
+                        for x in ENG["queue"]:
+                            if x["id"] in ids and not any(f["bvid"] == x["bvid"] and f["cid"] == x["cid"]
+                                                          for f in ENG["favs"]):
+                                f = dict(x)
+                                f["id"] = int(time.time() * 1000) % 900000000 + len(ENG["favs"])
+                                ENG["favs"].append(f); n += 1
+                    save(); self._json({"ok": True, "n": n}); return
+                if act == "play" and ln == "favs":
+                    pos = None
+                    with LOCK:
+                        for x in ENG["favs"]:
+                            if x["id"] not in ids:
+                                continue
+                            got = next((q for q in ENG["queue"]
+                                        if q["bvid"] == x["bvid"] and q["cid"] == x["cid"]), None)
+                            if not got:
+                                got = dict(x)
+                                got["id"] = int(time.time() * 1000) % 900000000 + len(ENG["queue"])
+                                ENG["queue"].append(got); n += 1
+                            if pos is None:
+                                pos = next(i for i, q in enumerate(ENG["queue"]) if q["id"] == got["id"])
+                    save()
+                    if pos is not None:
+                        ENGINE.push("play_index", index=pos)
+                    self._json({"ok": True, "n": n, "playing": pos}); return
+                self._json({"ok": False, "error": "未知批量动作"}); return
+            if p == "/api/queue/star":
+                i = int(body.get("id") or 0)
+                with LOCK:
+                    it = next((x for x in ENG["queue"] if x["id"] == i), None)
+                    if it and not any(f["bvid"] == it["bvid"] and f["cid"] == it["cid"] for f in ENG["favs"]):
+                        f = dict(it); f["id"] = int(time.time() * 1000) % 900000000 + len(ENG["favs"])
+                        ENG["favs"].append(f)
+                save(); self._json({"ok": True}); return
+            if p == "/api/favs/toqueue":
+                i = int(body.get("id") or 0)
+                with LOCK:
+                    it = next((x for x in ENG["favs"] if x["id"] == i), None)
+                    if it and not any(q["bvid"] == it["bvid"] and q["cid"] == it["cid"] for q in ENG["queue"]):
+                        q = dict(it); q["id"] = int(time.time() * 1000) % 900000000 + len(ENG["queue"])
+                        ENG["queue"].append(q)
+                        if ENG["index"] < 0:
+                            ENG["index"] = 0
+                save(); self._json({"ok": True}); return
+            if p == "/api/favs/play":
+                i = int(body.get("id") or 0)
+                with LOCK:
+                    it = next((x for x in ENG["favs"] if x["id"] == i), None)
+                    if it and not any(q["bvid"] == it["bvid"] and q["cid"] == it["cid"] for q in ENG["queue"]):
+                        q = dict(it); q["id"] = int(time.time() * 1000) % 900000000 + len(ENG["queue"])
+                        ENG["queue"].append(q)
+                    pos = next((n for n, q in enumerate(ENG["queue"])
+                                if it and q["bvid"] == it["bvid"] and q["cid"] == it["cid"]), None)
+                if pos is None:
+                    self._json({"ok": False, "error": "没找到这首"}); return
+                ENGINE.push("play_index", index=pos)
+                self._json({"ok": True}); return
+            if p in ("/api/queue/clear", "/api/favs/clear"):
+                ln = "queue" if p.startswith("/api/queue") else "favs"
+                src = ENG[ln]
+                with LOCK:
+                    n = len(src)
+                move_to_trash(ln, [x["id"] for x in src])
+                self._json({"ok": True, "moved": n}); return
+            if p == "/api/mode":
+                m = body.get("mode")
+                if m in ("list", "single", "shuffle", "once"):
+                    ENG["mode"] = m; save()
+                self._json({"ok": True, "mode": ENG["mode"]}); return
+            if p == "/api/quality":
+                q = body.get("quality")
+                if q in ("auto", "high", "std"):
+                    ENG["quality"] = q; save()
+                self._json({"ok": True, "quality": ENG["quality"]}); return
+            if p == "/api/sleep":
+                try:
+                    m = int(body.get("min") or 0)
+                except Exception:
+                    m = 0
+                m = max(0, min(600, m))
+                with LOCK:
+                    ENG["sleep_min"] = m
+                    ENG["sleep_until"] = (time.time() + m * 60) if m > 0 else 0
+                save()
+                self._json({"ok": True, "min": m}); return
+            if p == "/api/vol":
+                self._json({"ok": True, "volume": set_volume(int(body.get("v") or 0))}); return
+            if p == "/api/play":
+                idx = body.get("index")
+                ENGINE.push("play_index", index=(int(idx) if idx is not None else None))
+                self._json({"ok": True}); return
+            for name in ("next", "prev", "pause", "resume", "stop"):
+                if p == "/api/" + name:
+                    ENGINE.push(name); self._json({"ok": True}); return
+            if p == "/api/find":
+                discover(force=True)
+                self._json({"ok": True, "device": DEV["name"], "ip": DEV["ip"]}); return
+            if p == "/api/login/start":
+                self._json(login_start()); return
+            if p == "/api/logout":
+                AUTHD.update({"SESSDATA": "", "bili_jct": "", "DedeUserID": ""})
+                ENG["uname"] = ""
+                save_auth(); self._json({"ok": True}); return
+        except Exception as e:
+            self._json({"ok": False, "error": str(e)}, 500)
+            return
+        self.send_error(404)
+
+
+def add_from_text(text, target="queue"):
+    kind, val = resolve_input(text)
+    if not kind:
+        return {"ok": False, "error": "没识别出 B站 链接或 BV 号"}
+    try:
+        meta = video_meta(bv=val) if kind == "bvid" else video_meta(aid=val)
+        bv = meta.get("bvid") or val
+        pages = pagelist(bv=bv)
+    except Exception as e:
+        return {"ok": False, "error": "解析失败：%s" % e}
+    if not pages:
+        return {"ok": False, "error": "这个视频没有可播放的分P"}
+    with LOCK:
+        bucket = ENG["favs"] if target == "favs" else ENG["queue"]
+        have = {(x["bvid"], x["cid"]) for x in bucket}
+        added, base = 0, int(time.time() * 1000) % 900000000
+        for pg in pages:
+            if (bv, pg.get("cid")) in have:
+                continue
+            title = pg.get("part") or meta.get("title") or "未命名"
+            if len(pages) == 1:
+                title = meta.get("title") or title
+            bucket.append({"id": base + added + len(bucket), "bvid": bv, "page": pg.get("page", 1),
+                           "cid": pg.get("cid"), "title": title,
+                           "dur": int(pg.get("duration") or 0)})
+            added += 1
+        if target != "favs" and added and ENG["index"] < 0:
+            ENG["index"] = 0
+        total = len(bucket)
+    save()
+    return {"ok": True, "added": added, "total": total, "video": meta.get("title", bv),
+            "target": target}
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#8C1F28">
+<title>DLNA 音乐中控</title>
+<style>
+:root{--ink:#1c1a17;--paper:#f4efe6;--red:#8c1f28;--gold:#b8945f;--grey:#8a8378;--line:#e0d7c6}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--paper);color:var(--ink);
+ font:15px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+ padding-bottom:28px;padding-right:20px}
+#rail{position:fixed;right:3px;top:26%;bottom:26%;width:17px;z-index:80;touch-action:none;
+ border-radius:9px;background:rgba(140,31,40,.09);border:1px solid #e3d8c5;
+ display:flex;align-items:center;justify-content:center}
+#thumb{width:13px;height:44px;border-radius:7px;
+ background:linear-gradient(180deg,#c8a468,#8c1f28);box-shadow:0 2px 8px rgba(140,31,40,.3);
+ transition:transform .13s ease-out;position:relative}
+#thumb::after{content:"";position:absolute;left:50%;top:50%;width:3px;height:26px;
+ margin:-13px 0 0 -1.5px;border-radius:2px;background:rgba(255,255,255,.55)}
+#rail.live #thumb{transition:none;box-shadow:0 0 0 3px rgba(184,148,95,.28)}
+#rail .hint{display:none}
+header{background:linear-gradient(160deg,#8c1f28,#6b151d);color:#f7f2e8;padding:13px 16px 11px}
+header h1{margin:0;font-size:17px;font-weight:600;letter-spacing:.5px}
+header .sub{font-size:11.5px;opacity:.75;margin-top:3px}
+.wrap{padding:11px 13px}
+.card{background:#fffdf8;border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:11px;
+ box-shadow:0 1px 3px rgba(140,31,40,.06)}
+.now{background:linear-gradient(150deg,#8c1f28,#701620);color:#f7f2e8;border:0}
+.now .t{font-size:15px;font-weight:600;line-height:1.35;min-height:20px;word-break:break-all}
+.now .p{font-size:11.5px;opacity:.75;margin-top:4px}
+.bar{height:4px;background:rgba(255,255,255,.22);border-radius:2px;margin:9px 0 3px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--gold);width:0;transition:width .9s linear}
+.times{display:flex;justify-content:space-between;font-size:11px;opacity:.72}
+.ctrl{display:flex;gap:8px;margin-top:10px}
+.ctrl button{flex:1;border:0;border-radius:9px;padding:10px 0;font-size:14px;
+ background:rgba(255,255,255,.16);color:#fff;font-weight:500}
+.ctrl button:active{background:rgba(255,255,255,.3)}
+.ctrl .main{background:var(--gold);color:#3a1b06;font-weight:700;flex:1.25}
+.vol{display:flex;align-items:center;gap:9px;margin-top:12px}
+.vol span{font-size:12px;opacity:.8;flex:none}
+input[type=range]{-webkit-appearance:none;flex:1;height:4px;border-radius:2px;
+ background:rgba(255,255,255,.28);outline:none}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;
+ border-radius:50%;background:var(--gold);border:2px solid #fff8ec;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+input[type=text]{width:100%;padding:11px 12px;border:1px solid #d8cfbd;border-radius:9px;
+ font-size:14px;background:#fff;color:var(--ink);outline:none}
+input[type=text]:focus{border-color:var(--red)}
+.row{display:flex;gap:8px;margin-top:8px}
+.btn{border:0;border-radius:9px;padding:10px 14px;background:var(--red);color:#fff;
+ font-size:13.5px;font-weight:600;white-space:nowrap}
+.btn.ghost{background:#fff;color:var(--red);border:1px solid #d8cfbd;font-weight:500}
+.btn.mini{padding:8px 11px;font-size:12.5px}
+.modes{display:flex;gap:6px;flex-wrap:wrap}
+.modes button{flex:1;min-width:70px;padding:8px 2px;font-size:12.5px;border-radius:8px;
+ border:1px solid #d8cfbd;background:#fff;color:var(--grey)}
+.modes button.on{background:var(--red);color:#fff;border-color:var(--red);font-weight:600}
+.tabs{display:flex;gap:8px;margin-bottom:9px}
+.tabs button{flex:1;padding:9px 0;border-radius:9px;border:1px solid #d8cfbd;background:#fff;
+ color:var(--grey);font-size:13.5px;font-weight:600}
+.tabs button.on{background:var(--red);color:#fff;border-color:var(--red)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:8px;padding:10px 2px;border-bottom:1px solid #f0e9db}
+li:last-child{border-bottom:0}
+li .no{width:20px;font-size:11px;color:var(--grey);text-align:center;flex:none}
+li.on .no{color:var(--red);font-weight:700}
+li .ti{flex:1;font-size:13.5px;line-height:1.32;word-break:break-all}
+li.on .ti{color:var(--red);font-weight:600}
+li .du{font-size:11px;color:var(--grey);flex:none}
+li .ckbox{flex:none;width:26px;height:34px;display:flex;align-items:center;justify-content:center;
+ font-size:17px;color:transparent;border:1.5px solid #d8ccb4;border-radius:7px;background:#fffdf8;
+ margin-right:6px}
+li .ckbox.on{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec;font-weight:700}
+li .op{display:flex;gap:5px;flex:none}
+li .op button{width:34px;height:34px;border-radius:9px;border:1px solid #e6dcc9;background:#fbf6ec;
+ font-size:17px;line-height:1;padding:0;color:var(--grey);display:flex;align-items:center;justify-content:center}
+li .op button:active{background:#f0e5cf}
+li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
+.tip{font-size:12px;color:var(--grey);margin-top:7px;line-height:1.5}
+/* 列表工具条 */
+.lbar{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+.lbar .sel{font-size:12.5px;padding:6px 12px;border:1px solid #d8cfbd;background:#fbf6ec;
+ color:#6b665c;border-radius:9px;flex:none}
+.lbar .sel.on{background:#8c1f28;color:#fff;border-color:#8c1f28}
+.lbar .mid{flex:1;text-align:center;font-size:11.5px;color:#b3a894;overflow:hidden;
+ white-space:nowrap;text-overflow:ellipsis}
+/* 悬浮批量操作条 */
+.floatbar{position:sticky;top:6px;z-index:30;display:flex;gap:12px;justify-content:center;
+ padding:9px;margin:0 0 8px;background:rgba(255,253,248,.97);border:1px solid #ece3d2;
+ border-radius:12px;box-shadow:0 6px 18px rgba(28,26,23,.16)}
+.floatbar button{min-width:104px;padding:10px 18px;border-radius:9px;border:0;
+ font-size:14px;font-weight:600}
+.floatbar .del{background:#8c1f28;color:#fff}
+.floatbar .fav{background:#fdf3e0;color:#8a6a2f;border:1px solid #e8d3a8}
+.floatbar .play{background:#2f6b5e;color:#fff}
+.floatbar .res{background:#4a7c59;color:#fff}
+/* 可滑动条目 */
+li.sw{position:relative;overflow:hidden;display:block;padding:0;border:0}
+li.sw .swl{position:absolute;top:0;bottom:0;display:flex;align-items:center;font-size:12.5px;
+ font-weight:600;padding:0 18px;color:#fff;opacity:0}
+li.sw .swl.l{left:0}
+li.sw .swl.r{right:0}
+li.sw .swl.gold{background:#a9863f}
+li.sw .swl.green{background:#2f6b5e}
+li.sw .swl.red{background:#8c1f28}
+li.sw .swc{position:relative;background:var(--paper);display:flex;align-items:center;gap:8px;
+ padding:10px 2px;border-bottom:1px solid #f0e9db;transition:transform .16s ease-out;
+ touch-action:pan-y;will-change:transform}
+li.sw.drag .swc{transition:none}
+li.sw .swc .ck{width:22px;flex:none;font-size:17px;color:#c9c0ae;text-align:center;line-height:1}
+li.sw .swc .ck.on{color:var(--red)}
+li.sw .toast{position:absolute;left:0;right:0;bottom:0;text-align:center;font-size:11.5px;
+ padding:3px 0;color:#fff;font-weight:600}
+li.sw .toast.gold{background:#a9863f}
+li.sw .toast.green{background:#2f6b5e}
+li.sw .toast.red{background:#8c1f28}
+.msg{font-size:12px;color:var(--red);margin-top:6px;min-height:15px}
+h2{font-size:13px;margin:0 0 9px;color:var(--grey);font-weight:600;letter-spacing:.4px}
+#qrbox{text-align:center;padding:8px 0}
+#qrbox img{width:190px;height:190px;image-rendering:pixelated;border-radius:8px;background:#fff}
+.hide{display:none}
+.badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:8px;
+ background:rgba(184,148,95,.18);color:#8a6a2f;margin-left:6px}
+/* ---- v5 ---- */
+.mline{display:flex;align-items:center;justify-content:center;gap:9px;margin:1px 0 5px;
+ color:#b99a63;font-size:13px;line-height:1}
+.mline i{display:block;width:104px;height:1px;
+ background:linear-gradient(90deg,transparent,#dcc9a3 25%,#dcc9a3 75%,transparent)}
+header h1{font-size:21px;letter-spacing:.5px}
+header .sub{font-size:12px;color:#8a7c66}
+.sleep{display:flex;align-items:center;gap:5px;margin-top:11px;flex-wrap:wrap;
+ padding-top:9px;border-top:1px dashed #ece3d2}
+.sleep .lb{font-size:12px;color:#8a7c66;margin-right:2px}
+.sleep button{font-size:12px;padding:4px 9px;border-radius:7px;border:1px solid #e2d7c2;
+ background:#fffdf7;color:#6b5c47;font-family:inherit}
+.sleep button.on{background:#8c1f28;color:#fff6ea;border-color:#8c1f28}
+.sleep .left{font-size:12px;color:#8c1f28;font-variant-numeric:tabular-nums}
+.lyrhead{display:flex;align-items:center;justify-content:space-between;margin-bottom:2px}
+.lyr{max-height:120px;overflow-y:auto;text-align:center;line-height:2.0;font-size:13px;
+ color:#a2957f;scroll-behavior:smooth}
+.lyr .lyrline{padding:1px 4px}
+.lyr .lyrline.on{color:#8c1f28;font-weight:600;font-size:14px}
+li .ckbox{width:30px;height:34px;border:0;background:transparent;margin-right:2px}
+li .ckbox b{display:flex;align-items:center;justify-content:center;width:17px;height:17px;
+ border:1.5px solid #d9cdb6;border-radius:5px;background:#fffdf8;color:transparent;
+ font-size:11px;line-height:1}
+li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
+#floatbar button{font-size:13px;padding:6px 15px;border-radius:9px}
+.tip{margin:6px 0 0;line-height:1.65}
+#logintip{margin-top:5px}
+</style></head><body>
+<header>
+ <h1>DLNA 音乐中控</h1>
+ <div class="mline"><span>&#9835;</span><i></i><span>&#128266;</span></div>
+ <div class="sub" id="dev">正在找音响…</div>
+</header>
+<div class="wrap">
+
+<div class="card now">
+  <div class="t" id="nowt">未播放</div>
+  <div class="p" id="nowp"></div>
+  <div class="bar"><i id="bar"></i></div>
+  <div class="times"><span id="tp">0:00</span><span id="td">0:00</span></div>
+  <div class="ctrl">
+    <button onclick="act('prev')">上一首</button>
+    <button class="main" id="pp" onclick="toggle()">播放</button>
+    <button onclick="act('next')">下一首</button>
+  </div>
+  <div class="vol">
+    <span>音量</span>
+    <input type="range" id="vol" min="0" max="100" step="1" value="50"
+      oninput="document.getElementById('volv').textContent=this.value"
+      onchange="setvol(this.value)">
+    <span id="volv" style="width:26px;text-align:right">50</span>
+  </div>
+  <div class="sleep">
+    <span class="lb">定时停止</span>
+    <button data-s="0" onclick="sleepSet(0)" class="on">关</button>
+    <button data-s="15" onclick="sleepSet(15)">15分</button>
+    <button data-s="30" onclick="sleepSet(30)">30分</button>
+    <button data-s="60" onclick="sleepSet(60)">60分</button>
+    <button data-s="90" onclick="sleepSet(90)">90分</button>
+    <span class="left" id="sleepleft"></span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="lyrhead"><h2>歌词</h2>
+    <button class="btn ghost mini" id="lyrtog" onclick="lyrToggle()">隐藏</button></div>
+  <div class="lyr" id="lyr"><div class="lyrline">播放后自动加载歌词</div></div>
+</div>
+
+<div class="card">
+  <h2>添加 B站 音乐（多P合集会一次全加）</h2>
+  <input type="text" id="inp" placeholder="粘贴 B站 链接 / BV号 / 分享文本">
+  <div class="row">
+    <button class="btn" style="flex:1" onclick="add('queue')">加入待播放</button>
+    <button class="btn ghost" style="flex:1" onclick="add('favs')">加入收藏</button>
+  </div>
+  <div class="row">
+    <button class="btn ghost mini" style="flex:1" onclick="loginui()">B站 登录（扫码/粘贴）</button>
+    <button class="btn ghost mini" onclick="finddev()">找设备</button>
+  </div>
+  <div class="msg" id="msg"></div>
+  <div class="tip" id="logintip"></div>
+</div>
+
+<div class="card hide" id="logincard">
+  <h2>用 B站 App 扫码登录</h2>
+  <div id="qrbox"></div>
+  <div class="msg" id="qrmsg" style="text-align:center"></div>
+  <div style="text-align:center;color:#b3a894;font-size:11.5px;margin:14px 0 8px">— 或者不用扫码，粘贴登录信息 —</div>
+  <input type="text" id="ckin" placeholder="粘贴 SESSDATA 的值（或整条 Cookie）">
+  <div class="row"><button class="btn" style="flex:1" onclick="pasteLogin()">用粘贴的内容登录</button></div>
+  <div class="tip">电脑浏览器登录 B站 后按 F12 → Application（应用）→ Cookies → https://www.bilibili.com →
+  找到 <b>SESSDATA</b>，复制它的 Value 粘到上面。有效期一般几个月，过期再粘一次。</div>
+  <div class="row"><button class="btn ghost" style="flex:1" onclick="hideq()">关闭</button></div>
+</div>
+
+<div class="card">
+  <h2>播放模式 <span class="badge" id="qbadge"></span></h2>
+  <div class="modes" id="modes">
+    <button data-m="list">列表循环</button>
+    <button data-m="single">单曲循环</button>
+    <button data-m="shuffle">随机</button>
+    <button data-m="once">顺序一次</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="tabs">
+    <button id="tb_queue" class="on" onclick="tab('queue')">待播放 <span id="nq"></span></button>
+    <button id="tb_favs" onclick="tab('favs')">收藏 <span id="nf"></span></button>
+  </div>
+  <div class="lbar">
+    <button class="sel" id="allbtn" onclick="selAll()">全选</button>
+    <span class="mid" id="ltitle"></span>
+    <button class="sel" id="clrbtn" onclick="clearList()">清空</button>
+  </div>
+  <div class="floatbar hide" id="floatbar">
+    <button id="fbA" class="del">删除</button>
+    <button id="fbB" class="fav">收藏</button>
+  </div>
+  <ul id="list"></ul>
+  <div class="row"><button class="btn ghost" style="flex:1" id="trashbtn" onclick="trashView()">回收站</button></div>
+</div>
+
+</div>
+<div id="rail"><div id="thumb"></div><div class="hint">上下拖</div></div>
+<script src="/qrcode.js"></script>
+<script>
+let S={queue:[],favs:[],qtrash:[],ftrash:[],index:-1,mode:'list',playing:false,paused:false,pos:'00:00:00',dur:'0:00'};
+let TAB='queue', volTouched=false, SWIPING=false;
+const VIEWS={queue:{n:'待播放',empty:'还没有待播放的歌'},favs:{n:'收藏',empty:'收藏夹是空的'},
+ qtrash:{n:'待播放回收站',empty:'待播放回收站是空的'},ftrash:{n:'收藏回收站',empty:'收藏回收站是空的'}};
+/* 滑动动作：right=手指从左往右划，left=从右往左划 */
+const SWIPE={
+ queue:{right:{act:'fav',text:'加入收藏',cls:'gold'}, left:{act:'del',text:'删除',cls:'red'}},
+ favs: {right:{act:'del',text:'删除',cls:'red'},  left:{act:'play',text:'加入播放',cls:'green'}},
+ qtrash:{right:{act:'restore',text:'恢复',cls:'green'}, left:{act:'purge',text:'彻底删除',cls:'red'}},
+ ftrash:{right:{act:'restore',text:'恢复',cls:'green'}, left:{act:'purge',text:'彻底删除',cls:'red'}}};
+let SEL={queue:new Set(),favs:new Set(),qtrash:new Set(),ftrash:new Set()};
+let clrArm=0;
+let TOAST={id:null,text:'',cls:'',until:0};
+function arrOf(k){return k==='queue'?S.queue:k==='favs'?S.favs:k==='qtrash'?S.qtrash:S.ftrash}
+function tid(k){return (k==='queue'||k==='qtrash')?'queue':'favs'}
+function api(p,b){return fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(b||{})}).then(r=>r.json())}
+function act(a){api('/api/'+a)}
+function toggle(){api(S.playing?'/api/pause':'/api/resume')}
+function setvol(v){api('/api/vol',{v:parseInt(v)}).then(()=>{volTouched=true})}
+function add(t){
+  const el=document.getElementById('inp'), v=el.value.trim();
+  if(!v){return}
+  document.getElementById('msg').textContent='解析中…';
+  api('/api/add',{text:v,target:t}).then(r=>{
+    if(r.ok){document.getElementById('msg').textContent='已加入 '+(t==='favs'?'收藏':'待播放')+' '+r.added+' 首';
+      el.value=''; TAB=(t==='favs'?'favs':'queue'); load()}
+    else{document.getElementById('msg').textContent=r.error||'失败'}
+  }).catch(()=>{document.getElementById('msg').textContent='网络错误'})
+}
+function tab(t){TAB=t;SEL[t]=SEL[t]||new Set();render()}
+function trashView(){
+  if(TAB==='queue')TAB='qtrash';
+  else if(TAB==='favs')TAB='ftrash';
+  else if(TAB==='qtrash')TAB='queue';
+  else TAB='favs';
+  render();
+}
+function toggleSel(k,id){const s=SEL[k]; s.has(id)?s.delete(id):s.add(id); render()}
+function selAll(){const k=TAB,a=arrOf(k),s=SEL[k];
+  if(a.length&&s.size===a.length)s.clear(); else a.forEach(x=>s.add(x.id));
+  render()}
+function clearList(){
+  const k=TAB, a=arrOf(k); if(!a.length)return;
+  const ids=a.map(x=>x.id);
+  if(k==='qtrash'||k==='ftrash'){
+    if(!clrArm){clrArm=1; render();
+      setTimeout(()=>{if(clrArm){clrArm=0; render()}} ,3000); return;}
+    clrArm=0; render();
+    api('/api/trash/purge',{list:tid(k),ids:ids}).then(()=>{SEL[k].clear();load()});
+    return;
+  }
+  api(k==='queue'?'/api/queue/remove':'/api/favs/remove',{ids:ids})
+    .then(()=>{SEL[k].clear();load()});
+}
+function toast(it,text,cls){TOAST={id:it.id,text:text,cls:cls,until:Date.now()+1600}}
+function rowAct(k,it,a){
+  const id=it.id;
+  if(a==='tap'){
+    if(k==='queue'){const n=arrOf('queue').findIndex(x=>x.id===id); if(n>=0)api('/api/play',{index:n}).then(load)}
+    else if(k==='favs')api('/api/favs/play',{id:id}).then(load);
+    return;
+  }
+  if(a==='fav'){api('/api/queue/star',{id:id}).then(()=>{toast(it,'加入收藏','gold');load()})}
+  else if(a==='play'){api('/api/favs/play',{id:id}).then(()=>{toast(it,'加入播放','green');load()})}
+  else if(a==='del'){const ln=(k==='queue')?'queue':'favs';
+    api('/api/'+ln+'/remove',{id:id}).then(()=>{toast(it,'已移入回收站','red');load()})}
+  else if(a==='restore'){api('/api/trash/restore',{list:tid(k),ids:[id]}).then(()=>{toast(it,'已恢复','green');load()})}
+  else if(a==='purge'){api('/api/trash/purge',{list:tid(k),ids:[id]}).then(()=>{toast(it,'已彻底删除','red');load()})}
+}
+function swipeAct(k,it,dir){
+  const sp=SWIPE[k][dir], id=it.id;
+  const done=()=>{toast(it,sp.text,sp.cls);load()};
+  if(sp.act==='fav')api('/api/queue/star',{id:id}).then(done);
+  else if(sp.act==='play')api('/api/favs/play',{id:id}).then(done);
+  else if(sp.act==='del')api('/api/'+(k==='queue'?'queue':'favs')+'/remove',{id:id}).then(done);
+  else if(sp.act==='restore')api('/api/trash/restore',{list:tid(k),ids:[id]}).then(done);
+  else if(sp.act==='purge')api('/api/trash/purge',{list:tid(k),ids:[id]}).then(done);
+}
+function bulk(a){
+  const k=TAB, ids=Array.from(SEL[k]); if(!ids.length)return;
+  let p,b;
+  if(a==='del'&&(k==='queue'||k==='favs')){p='/api/'+k+'/remove'; b={ids:ids}}
+  else if(a==='fav'){p='/api/bulk'; b={list:'queue',action:'fav',ids:ids}}
+  else if(a==='play'){p='/api/bulk'; b={list:'favs',action:'play',ids:ids}}
+  else if(a==='restore'){p='/api/trash/restore'; b={list:tid(k),ids:ids}}
+  else if(a==='purge'){p='/api/trash/purge'; b={list:tid(k),ids:ids}}
+  else return;
+  api(p,b).then(()=>{SEL[k].clear();load()});
+}
+function attachSwipe(li,k,it){
+  const c=li.querySelector('.swc'), L=li.querySelector('.swl.l'), R=li.querySelector('.swl.r');
+  let x0=0,y0=0,dx=0,lock=null;
+  li.addEventListener('pointerdown',e=>{
+    if(e.target.closest('button'))return;
+    x0=e.clientX;y0=e.clientY;dx=0;lock=null;
+  });
+  li.addEventListener('pointermove',e=>{
+    if(!x0)return;
+    const mx=e.clientX-x0,my=e.clientY-y0;
+    if(!lock){
+      if(Math.abs(mx)<10)return;
+      if(Math.abs(mx)>Math.abs(my)*1.3){lock='x';SWIPING=true;li.classList.add('drag')}
+      else{lock='y';return}
+    }
+    if(lock!=='x')return;
+    if(e.cancelable)e.preventDefault();
+    dx=Math.max(-120,Math.min(120,mx));
+    c.style.transform='translateX('+dx+'px)';
+    const t=Math.min(1,Math.abs(dx)/90);
+    if(dx>0){L.style.opacity=t;R.style.opacity=0}else{R.style.opacity=t;L.style.opacity=0}
+  },{passive:false});
+  function end(){
+    if(!x0)return;
+    const moved=dx; x0=0; li.classList.remove('drag');
+    c.style.transform=''; L.style.opacity=0; R.style.opacity=0;
+    setTimeout(()=>{SWIPING=false},80);
+    if(Math.abs(moved)>64)swipeAct(k,it,moved>0?'right':'left');
+  }
+  li.addEventListener('pointerup',end);
+  li.addEventListener('pointercancel',end);
+}
+function finddev(){api('/api/find').then(r=>{alert(r.ok?('找到：'+r.device+' '+r.ip):'没找到');load()})}
+function play(i){api('/api/play',{index:i}).then(load)}
+function pasteLogin(){
+  const el=document.getElementById('ckin'), v=el.value.trim();
+  const msg=document.getElementById('qrmsg');
+  if(!v){msg.textContent='先粘贴 SESSDATA 再点';return}
+  msg.textContent='校验中…';
+  api('/api/auth/paste',{text:v}).then(r=>{
+    if(r.ok){msg.textContent='登录成功：'+r.uname; el.value='';
+      if(qrt){clearInterval(qrt);qrt=null}
+      setTimeout(()=>{hideq();load()},1200)}
+    else{msg.textContent=r.error||'失败'}
+  }).catch(()=>{msg.textContent='网络错误'})
+}
+function hms(v){const p=(v||'0:0').split(':').map(Number);return p.length===3?p[0]*3600+p[1]*60+p[2]:p[0]*60+p[1]}
+function fm(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function render(){
+  if(SWIPING)return;            // 手指正在滑动时不要重建 DOM
+  document.getElementById('dev').textContent=(S.devmodel?S.devmodel+' · ':'')+(S.devname||S.device||'未连接');
+  const sl=S.sleep_left||0;
+  document.getElementById('sleepleft').textContent=sl>0?('剩余 '+fm(sl)):'';
+  document.querySelectorAll('.sleep button').forEach(
+    b=>b.classList.toggle('on',(+b.dataset.s||0)===(S.sleep_min||0)));
+  const c=S.cur;
+  document.getElementById('nowt').textContent=c?c.title:'未播放';
+  document.getElementById('nowp').textContent=S.playing?'播放中':(S.paused?'已暂停':'已停止');
+  const p=hms(S.pos), d=S.cur?(S.cur.dur||0):0;
+  document.getElementById('bar').style.width=(d?Math.min(100,p/d*100):0)+'%';
+  document.getElementById('tp').textContent=fm(p);
+  document.getElementById('td').textContent=fm(d);
+  document.getElementById('pp').textContent=S.playing?'暂停':(S.paused?'继续':'播放');
+  document.getElementById('msg').textContent=S.msg||'';
+  if(S.volume!=null&&!volTouched){document.getElementById('vol').value=S.volume;
+    document.getElementById('volv').textContent=S.volume}
+  document.getElementById('logintip').textContent=S.logged?
+    ('已登录：'+S.uname+'　音质：高'):'未登录，当前标准音质。建议登录（扫码或粘贴），登录后自动换高音质。';
+  document.getElementById('qbadge').textContent=S.logged?'高音质':'标准音质';
+  document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('on',b.dataset.m===S.mode));
+  renderList();
+}
+function renderList(){
+  const k=TAB, arr=arrOf(k), sel=SEL[k], inTrash=(k==='qtrash'||k==='ftrash');
+  const base=inTrash?(k==='qtrash'?'queue':'favs'):k;
+  document.getElementById('tb_queue').classList.toggle('on',base==='queue');
+  document.getElementById('tb_favs').classList.toggle('on',base==='favs');
+  document.getElementById('nq').textContent='('+(S.queue||[]).length+')';
+  document.getElementById('nf').textContent='('+(S.favs||[]).length+')';
+  document.getElementById('ltitle').textContent=VIEWS[k].n+(sel.size?'　已选 '+sel.size:'');
+  document.getElementById('allbtn').classList.toggle('on',arr.length>0&&sel.size===arr.length);
+  const cb=document.getElementById('clrbtn');
+  cb.textContent=clrArm?'确定清空？':(inTrash?'清空回收站':'清空');
+  cb.classList.toggle('on',!!clrArm);
+  document.getElementById('trashbtn').textContent
+    =inTrash?('← 返回'+(k==='qtrash'?'待播放':'收藏')+'列表')
+    :('回收站 ('+(k==='queue'?(S.qtrash||[]).length:(S.ftrash||[]).length)+')');
+  const fb=document.getElementById('floatbar'), A=document.getElementById('fbA'), B=document.getElementById('fbB');
+  if(sel.size){
+    fb.classList.remove('hide');
+    if(k==='queue'){A.className='del';A.textContent='删除';B.className='fav';B.textContent='收藏';
+      A.onclick=()=>bulk('del');B.onclick=()=>bulk('fav')}
+    else if(k==='favs'){A.className='play';A.textContent='播放';B.className='del';B.textContent='删除';
+      A.onclick=()=>bulk('play');B.onclick=()=>bulk('del')}
+    else{A.className='del';A.textContent='删除';B.className='res';B.textContent='恢复';
+      A.onclick=()=>bulk('purge');B.onclick=()=>bulk('restore')}
+  }else fb.classList.add('hide');
+  const ul=document.getElementById('list');ul.innerHTML='';
+  if(!arr.length){
+    ul.innerHTML='<li style="justify-content:center;color:#8a8378;font-size:13px;padding:18px 0">'
+      +VIEWS[k].empty+'</li>';
+    return;
+  }
+  for(let n=0;n<arr.length;n++)ul.appendChild(buildRow(arr[n],n,k));
+  loadLyric(); tickLyr();
+}
+
+/* ---------- 定时停止 ---------- */
+function sleepSet(m){api('/api/sleep',{min:m}).then(()=>load())}
+
+/* ---------- 歌词 ---------- */
+let LYR=[], LYKEY='', LYRBOX_HIDE=false;
+function lyrToggle(){
+  LYRBOX_HIDE=!LYRBOX_HIDE;
+  document.getElementById('lyr').classList.toggle('hide',LYRBOX_HIDE);
+  document.getElementById('lyrtog').textContent=LYRBOX_HIDE?'显示':'隐藏';
+}
+function loadLyric(){
+  const c=S.cur;
+  if(!c||!c.bvid){LYR=[];LYKEY='';return}
+  const key=c.bvid+':'+(c.cid||0);
+  if(key===LYKEY)return;
+  LYKEY=key; LYR=[];
+  document.getElementById('lyr').innerHTML='<div class="lyrline">找歌词中…</div>';
+  fetch('/api/lyric?bvid='+encodeURIComponent(c.bvid)+'&cid='+(c.cid||0)
+    +'&title='+encodeURIComponent(c.title||''))
+    .then(r=>r.json()).then(r=>{LYR=r.lines||[];paintLyr()}).catch(()=>{});
+}
+function paintLyr(){
+  const box=document.getElementById('lyr');
+  if(!LYR.length){
+    box.innerHTML='<div class="lyrline">'+(LYKEY?'没找到这首歌的歌词':'播放后自动加载歌词')+'</div>';
+    return;
+  }
+  box.innerHTML=LYR.map(l=>'<div class="lyrline">'+(l[1]||'·')+'</div>').join('');
+  box.dataset.cur='';
+  tickLyr(true);
+}
+function tickLyr(force){
+  const box=document.getElementById('lyr');
+  if(!LYR.length)return;
+  const t=hms(S.pos);
+  let k=-1;
+  for(let i=0;i<LYR.length;i++){if(LYR[i][0]<=t)k=i;else break}
+  if(!force&&String(k)===box.dataset.cur)return;
+  box.dataset.cur=String(k);
+  const lines=box.querySelectorAll('.lyrline');
+  lines.forEach((d,i)=>d.classList.toggle('on',i===k));
+  if(lines[k]){
+    const top=lines[k].offsetTop||0;
+    box.scrollTop=Math.max(0,top-box.clientHeight/2+16);
+  }
+}
+function buildRow(it,n,k){
+  const sp=SWIPE[k], sel=SEL[k].has(it.id);
+  const li=document.createElement('li');
+  li.className='sw'+(k==='queue'&&n===S.index?' on':'');
+  li.dataset.id=it.id;
+  let ops, no;
+  if(k==='queue'){no=String(n+1);
+    ops='<button data-a="fav" title="收藏">★</button><button data-a="del" title="删除">✕</button>'}
+  else if(k==='favs'){no='♪';
+    ops='<button data-a="play" class="gold" title="加入播放">▶</button><button data-a="del" title="删除">✕</button>'}
+  else{no='♻';
+    ops='<button data-a="purge" title="彻底删除">🗑</button><button data-a="restore" class="gold" title="恢复">↺</button>'}
+  li.innerHTML=
+    '<div class="swl l '+sp.right.cls+'">'+sp.right.text+'</div>'+
+    '<div class="swl r '+sp.left.cls+'">'+sp.left.text+'</div>'+
+    '<div class="swc"><span class="ckbox'+(sel?' on':'')+'" data-a="ck"><b>'+(sel?'✓':'')+'</b></span>'+
+      '<span class="no">'+no+'</span><span class="ti">'+(it.title||'')+'</span>'+
+      '<span class="du">'+fm(it.dur||0)+'</span><span class="op">'+ops+'</span></div>'+
+    (TOAST.id===it.id&&Date.now()<TOAST.until
+      ?'<div class="toast '+TOAST.cls+'">'+TOAST.text+'</div>':'');
+  li.querySelectorAll('.op button').forEach(b=>{
+    b.onclick=e=>{e.stopPropagation();rowAct(k,it,b.dataset.a)};
+  });
+  const ck=li.querySelector('.ckbox');
+  if(ck)ck.onclick=e=>{e.stopPropagation();toggleSel(k,it.id)};
+  li.onclick=()=>rowAct(k,it,'tap');
+  attachSwipe(li,k,it);
+  return li;
+}
+function load(){fetch('/api/state').then(r=>r.json()).then(s=>{S=s;render()})}
+document.querySelectorAll('#modes button').forEach(b=>{
+  b.onclick=()=>api('/api/mode',{mode:b.dataset.m}).then(load)});
+document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter')add('queue')});
+let qrt=null;
+function hideq(){document.getElementById('logincard').classList.add('hide');
+  if(qrt){clearInterval(qrt);qrt=null}}
+function loginui(){
+  if(S.logged){if(confirm('已登录 '+S.uname+'。要退出登录吗？')){
+    api('/api/logout').then(()=>load())}return}
+  api('/api/login/start').then(r=>{
+    if(!r.url){alert('生成二维码失败');return}
+    const box=document.getElementById('qrbox');
+    try{
+      const qr=qrcode(0,'M');qr.addData(r.url);qr.make();
+      box.innerHTML=qr.createImgTag(6,4);
+    }catch(e){box.textContent='二维码生成失败'}
+    document.getElementById('logincard').classList.remove('hide');
+    document.getElementById('qrmsg').textContent='请用 B站 App 扫一扫';
+    document.getElementById('logincard').scrollIntoView({behavior:'smooth'});
+    if(qrt)clearInterval(qrt);
+    qrt=setInterval(()=>{
+      fetch('/api/login/poll?key='+encodeURIComponent(r.key)).then(x=>x.json()).then(p=>{
+        document.getElementById('qrmsg').textContent=p.msg||'';
+        if(p.ok){clearInterval(qrt);qrt=null;
+          document.getElementById('qrmsg').textContent='登录成功：'+p.uname;
+          setTimeout(()=>{hideq();load()},1200)}
+      }).catch(()=>{})
+    },2000);
+  })
+}
+// ===== 触摸板式惯性滑动（按住上下拖：离原位越远滚越快，越近越慢）=====
+const rail=document.getElementById('rail'), thumb=document.getElementById('thumb');
+let padOn=false, py0=0, pdy=0, raf=null;
+const LIM=140;            // 最大位移
+function padLoop(){
+  if(Math.abs(pdy)>2){
+    const n=Math.min(1, Math.abs(pdy)/LIM);
+    window.scrollBy(0, Math.sign(pdy)*Math.pow(n,1.55)*70);
+    raf=requestAnimationFrame(padLoop);
+  } else { raf=null; }
+}
+rail.addEventListener('pointerdown',e=>{
+  padOn=true; py0=e.clientY; pdy=0; rail.classList.add('live');
+  try{rail.setPointerCapture(e.pointerId)}catch(_){}
+  e.preventDefault();
+});
+rail.addEventListener('pointermove',e=>{
+  if(!padOn) return; e.preventDefault();
+  pdy=e.clientY-py0;
+  const d=Math.max(-LIM, Math.min(LIM, pdy));
+  thumb.style.transform='translateY('+d+'px)';
+  if(!raf) raf=requestAnimationFrame(padLoop);
+});
+function padEnd(){
+  padOn=false; pdy=0; rail.classList.remove('live');
+  thumb.style.transform='translateY(0)';
+  if(raf){cancelAnimationFrame(raf); raf=null;}
+}
+rail.addEventListener('pointerup',padEnd);
+rail.addEventListener('pointercancel',padEnd);
+rail.addEventListener('pointerleave',padEnd);
+
+load();setInterval(load,2000);
+</script></body></html>
+"""
+
+
+def main():
+    load(); _load_dev()
+    global ENGINE
+    ENGINE = Engine(); ENGINE.start()
+    try:
+        discover(force=not bool(DEV.get("model")))   # 首次或缺型号时重新嗅探，拿真型号
+    except Exception:
+        pass
+    try:
+        get_volume()
+    except Exception:
+        pass
+    if logged_in():
+        try:
+            nav = http_get("https://api.bilibili.com/x/web-interface/nav", with_cookie=True)
+            ENG["uname"] = (nav.get("data") or {}).get("uname") or ""
+        except Exception:
+            pass
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("DLNA 音乐中控: http://%s:%d" % (local_ip(), PORT))
+    sys.stderr.write("listening %d\n" % PORT)
+    srv.serve_forever()
+
+
+ENGINE = None
+if __name__ == "__main__":
+    main()

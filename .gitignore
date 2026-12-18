@@ -1,0 +1,8 @@
+data.json
+auth.json
+device.json
+lyric.json
+srv.log
+cache/
+__pycache__/
+*.pyc
