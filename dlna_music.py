@@ -1004,42 +1004,39 @@ class Engine(threading.Thread):
         ENG["paused"] = True
 
     def do_resume(self):
-        pos = ENG.get("cur_pos") or "00:00:00"
-        ok = False
-        for attempt in (1, 2):
-            try:
-                soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-            except Exception as e:
-                ENG["msg"] = "继续失败：%s" % e
-                return
-            time.sleep(0.5)
-            try:
-                st = get_state_remote()
-            except Exception:
-                st = ""
-            if st == "PLAYING":
-                ok = True
-                break
-            # 小爱偶发「Play 不理」：先把位置 Seek 回去再 Play
-            if attempt == 1:
+        """小爱 Pause 之后引擎是死的：TransportState 谎报 PLAYING、单发 Play 不动、
+        连 Stop 也要留个空档。实测唯一稳的顺序是：
+        Stop → 等 1.2s → 重新推同一个 URI → Seek 回原位置。
+        代价是约 3 秒重新缓冲，换来「继续」真的能继续，且不从头上重播。"""
+        if not (0 <= ENG["index"] < len(ENG["queue"])):
+            ENG["msg"] = "没有可继续的曲目"
+            return
+        item = dict(ENG["queue"][ENG["index"]])
+        base = hms2s(ENG.get("cur_pos") or "00:00:00")
+        try:
+            soap("Stop", "<InstanceID>0</InstanceID>")
+        except Exception:
+            pass
+        time.sleep(1.2)
+        try:
+            play_item(item)
+        except Exception as e:
+            ENG["msg"] = "继续失败：%s" % e
+            return
+        time.sleep(1.0)
+        if base > 3:
+            for _ in range(3):
                 try:
                     soap("Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit>"
-                                 "<Target>%s</Target>" % pos)
-                    time.sleep(0.3)
+                                 "<Target>%s</Target>" % time.strftime("%H:%M:%S", time.gmtime(int(base))))
+                    break
                 except Exception:
-                    pass
-        if not ok:                       # 两次都不动 -> 重新推流同一个条目
-            if 0 <= ENG["index"] < len(ENG["queue"]):
-                try:
-                    play_item(dict(ENG["queue"][ENG["index"]]))
-                    ENG["msg"] = "已重新推送当前曲目"
-                    ok = True
-                except Exception as e:
-                    ENG["msg"] = "继续失败：%s" % e
-                    return
-        self.started_at = time.time() - hms2s(pos)
+                    time.sleep(0.5)
+        self.started_at = time.time() - base
         ENG["playing"] = True
         ENG["paused"] = False
+        ENG["cur_pos"] = time.strftime("%H:%M:%S", time.gmtime(int(base)))
+        ENG["msg"] = "" if base < 3 else "已从 %s 继续" % fmt(base)
 
     def do_stop(self):
         ENG["playing"] = False
