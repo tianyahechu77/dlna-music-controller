@@ -177,16 +177,22 @@ sh keepalive.sh start|auto|stop|status      # 同一份状态的命令行开关
 
 ## 主要 HTTP 接口
 
-| 方法 | 路径 | 用途 |
+| 方法 | 路径 | 参数 / 用途 |
 |---|---|---|
-| GET | `/api/state` | 队列、收藏、播放状态、缓存/保活配置 |
-| GET | `/api/keepalive` | 保活状态（是否持有、持有多久、上次拉流） |
-| POST | `/api/keepalive` | `{"mode":"auto\|always\|off","idle":120}` |
-| GET/POST | `/api/cache` | 缓存统计 / `{"mode":"lru\|after\|keep\|cap","n":12,"cap":3000}` |
-| POST | `/api/add` | 加链接（B站/抖音/网易云/直链） |
-| POST | `/api/play` `/api/pause` `/api/next` `/api/prev` | 播放控制 |
-| POST | `/api/seek` `/api/volume` `/api/sleep` | 跳转 / 音量 / 定时停止 |
-| GET | `/f/<name>` | 给音箱喂音频文件（支持 Range） |
+| GET | `/api/state` | 队列、收藏、播放状态、缓存与保活配置、下载进度 |
+| GET | `/api/keepalive` | 保活状态：是否持有、持有多久、上次拉流、是否可用 |
+| POST | `/api/keepalive` | `{"mode":"auto|always|off","idle":120}` |
+| GET/POST | `/api/cache` | 缓存统计 / `{"mode":"lru|after|keep|cap","n":12,"cap":3000}` |
+| POST | `/api/add` | `{"text":"链接或分享文本","target":"queue|favs"}` |
+| POST | `/api/play` | `{"index":0}` 播第几首；不带 index = 继续当前 |
+| POST | `/api/pause` `/api/resume` `/api/stop` | 暂停 / 继续 / 停止 |
+| POST | `/api/next` `/api/prev` | 下一首 / 上一首 |
+| POST | `/api/seek` | `{"pos":秒}` |
+| POST | `/api/vol` | `{"v":0-100}` |
+| POST | `/api/sleep` | `{"min":30}` 定时停止（0 = 取消） |
+| POST | `/api/mode` | `{"mode":"list|single|shuffle|once"}` |
+| POST | `/api/find` | 重新搜索局域网里的 DLNA 设备 |
+| GET | `/f/<文件名>` | 给音箱喂音频（支持 Range） |
 
 ## 常见问题
 
