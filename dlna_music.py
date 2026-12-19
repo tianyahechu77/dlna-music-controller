@@ -697,9 +697,15 @@ def _http_json(url, timeout=12, headers=None):
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "replace"))
 
 
-def lyric_get(bvid, cid, title, netid="", src="auto"):
+def lyric_get(bvid, cid, title, netid="", src="auto", refresh=False):
     key = ("ne:%s" % netid) if netid else ("%s:%s" % (bvid or "", cid or "0"))
     db = _lyric_load()
+    if refresh:                       # 校准：丢掉这首歌的本地缓存，强制重新拉
+        try:
+            db.pop(key, None)
+            _lyric_save(db)
+        except Exception:
+            pass
     if key in db and src in ("auto", db[key].get("source", "")):
         r = dict(db[key])
         r["lines"] = [[t, to_simplified(x)] for t, x in r.get("lines", [])]
@@ -1515,7 +1521,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                      (q.get("cid") or ["0"])[0],
                                      (q.get("title") or [""])[0],
                                      (q.get("netid") or [""])[0],
-                                     (q.get("src") or ["auto"])[0]))
+                                     (q.get("src") or ["auto"])[0],
+                                     (q.get("refresh") or ["0"])[0] in ("1", "true")))
             except Exception as e:
                 self._json({"ok": False, "lines": [], "error": str(e)})
             return
@@ -2004,12 +2011,26 @@ li .op button:active{background:#f0e5cf}
 li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
 .tip{font-size:12px;color:var(--grey);margin-top:7px;line-height:1.5}
 /* 列表工具条 */
-.lbar{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+.lbar{display:flex;align-items:center;gap:6px;margin:0 0 8px;position:relative}
 .lbar .sel{font-size:12.5px;padding:6px 12px;border:1px solid #d8cfbd;background:#fbf6ec;
  color:#6b665c;border-radius:9px;flex:none}
 .lbar .sel.on{background:#8c1f28;color:#fff;border-color:#8c1f28}
-.lbar .mid{flex:1 1 auto;min-width:0;text-align:right;font-size:11px;color:#b3a894;white-space:nowrap;overflow:hidden}
-.lbar .srch{flex:0 1 25%;min-width:76px;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
+.lbar .mid{display:none}
+/* ---- v14 工具条：模式下拉 + 窄搜索 ---- */
+.lbar .sel{flex:0 0 auto}
+.mbtn{flex:0 0 auto;font-size:11.5px;line-height:1;padding:6px 7px;border:1px solid #d8cfbd;border-radius:8px;background:#fbf6ec;color:#5a4a3a;white-space:nowrap}
+#modes.mpop{position:absolute;top:calc(100% + 4px);left:0;z-index:70;display:none;flex-direction:column;gap:3px;background:#fffaf0;border:1px solid #d8cfbd;border-radius:10px;padding:5px;box-shadow:0 6px 18px rgba(60,40,20,.16);min-width:104px}
+#modes.mpop.open{display:flex}
+#modes.mpop button{font-size:12px;line-height:1.2;padding:7px 10px;border:1px solid transparent;background:transparent;border-radius:7px;text-align:left;white-space:nowrap;color:#4a4034}
+#modes.mpop button.on{background:#8c1f28;color:#fff6ea}
+#setbtn{position:absolute;right:11px;top:11px;font-size:11.5px;line-height:1;padding:6px 9px;border:1px solid #d8cfbd;border-radius:8px;background:#fffaf0;color:#5a4a3a}
+.sheet{position:fixed;inset:0;z-index:150;background:rgba(40,30,20,.36);display:flex;align-items:flex-end}
+.sheet.hide{display:none}
+.sheet .panel{width:100%;max-height:84vh;overflow-y:auto;background:#fdf8ef;border-radius:16px 16px 0 0;padding:12px 12px 24px;box-shadow:0 -8px 24px rgba(0,0,0,.2)}
+.sheet .ph{display:flex;align-items:center;justify-content:space-between;margin:2px 2px 10px}
+.sheet .ph b{font-size:14px;color:#4a4034}
+.sheet .ph button{font-size:12px;padding:5px 11px;border:1px solid #d8cfbd;border-radius:8px;background:#fffaf0}
+.lbar .srch{flex:0 0 66px;width:66px;margin-left:auto;text-align:center;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
  background:#fffdf8;border-radius:9px;color:#4a4034;outline:none;-webkit-appearance:none}
 /* 悬浮批量操作条 */
 .floatbar{position:sticky;top:6px;z-index:30;display:flex;gap:12px;justify-content:center;
@@ -2127,9 +2148,10 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 .lyrline.on{opacity:1;font-size:calc(var(--ls,15px) + 3px)}
 /* ---- v8 end ---- */
 </style></head><body>
-<header>
+<header style="position:relative">
  <h1>DLNA 音乐中控</h1>
  <div class="sub" id="dev">正在找音响…</div>
+ <button id="setbtn" onclick="sheetOpen()" title="缓存 / 保活 / 音质">设置</button>
 </header>
 <div class="wrap">
 
@@ -2164,6 +2186,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
       <button id="lyrmode" onclick="lyrMode()" title="歌词滚动：自动跟随 / 手动">自动</button>
       <button id="lyrsrcbtn" onclick="lyrMenu(event)">源</button>
       <button id="lyrsetbtn" onclick="lyrSet(event)">设置</button>
+      <button id="lyrcal" onclick="lyrCal()" title="歌词不对？清缓存重新拉一次">校准</button>
     </span>
   </div>
   <div class="lyr" id="lyr"><div class="lyrline">播放后自动加载歌词</div></div>
@@ -2197,16 +2220,36 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   <div class="row"><button class="btn ghost" style="flex:1" onclick="hideq()">关闭</button></div>
 </div>
 
+
 <div class="card">
-  <h2>播放模式 <span class="badge" id="qbadge"></span></h2>
-  <div class="modes" id="modes">
-    <button data-m="list">列表循环</button>
-    <button data-m="single">单曲循环</button>
-    <button data-m="shuffle">随机</button>
-    <button data-m="once">顺序一次</button>
+  <div class="tabs">
+    <button id="tb_queue" class="on" onclick="tab('queue')">待播放 <span id="nq"></span></button>
+    <button id="tb_favs" onclick="tab('favs')">收藏 <span id="nf"></span></button>
   </div>
+  <div class="lbar">
+    <button class="sel" id="allbtn" onclick="selAll()">全选</button>
+    <button class="mbtn" id="mbtn" onclick="modePop(event)">列表循环 ▾</button>
+    <div class="modes mpop" id="modes">
+      <button data-m="list">列表循环</button>
+      <button data-m="single">单曲循环</button>
+      <button data-m="shuffle">随机</button>
+      <button data-m="once">顺序一次</button>
+    </div>
+    <input id="srch" class="srch" placeholder="搜歌名" oninput="SRCH=this.value.trim();renderList()">
+  </div>
+  <div class="floatbar hide" id="floatbar">
+    <button id="fbA" class="del">删除</button>
+    <button id="fbB" class="fav">收藏</button>
+  </div>
+  <ul id="list"></ul>
+  <div class="row"><button class="btn ghost" style="flex:1" id="trashbtn" onclick="trashView()">回收站</button></div>
 </div>
 
+</div>
+<div class="sheet hide" id="sheet" onclick="if(event.target===this)sheetClose()">
+  <div class="panel">
+    <div class="ph"><b>设置</b><button onclick="sheetClose()">关闭</button></div>
+    <div class="tip">当前音质：<span class="badge" id="qbadge"></span></div>
 <div class="card">
   <h2>缓存（本机文件） <span class="badge" id="ccbadge"></span></h2>
   <div class="modes" id="ccmodes">
@@ -2232,25 +2275,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   </div>
   <div class="tip" id="kltip"></div>
 </div>
-
-<div class="card">
-  <div class="tabs">
-    <button id="tb_queue" class="on" onclick="tab('queue')">待播放 <span id="nq"></span></button>
-    <button id="tb_favs" onclick="tab('favs')">收藏 <span id="nf"></span></button>
   </div>
-  <div class="lbar">
-    <button class="sel" id="allbtn" onclick="selAll()">全选</button>
-    <input id="srch" class="srch" placeholder="搜歌名" oninput="SRCH=this.value.trim();renderList()">
-    <span class="mid" id="ltitle"></span>
-  </div>
-  <div class="floatbar hide" id="floatbar">
-    <button id="fbA" class="del">删除</button>
-    <button id="fbB" class="fav">收藏</button>
-  </div>
-  <ul id="list"></ul>
-  <div class="row"><button class="btn ghost" style="flex:1" id="trashbtn" onclick="trashView()">回收站</button></div>
-</div>
-
 </div>
 <div id="rail"><div id="thumb"></div><div class="hint">上下拖</div></div>
 <script src="/qrcode.js"></script>
@@ -2294,8 +2319,13 @@ function trashView(){
   render();
 }
 function toggleSel(k,id){const s=SEL[k]; s.has(id)?s.delete(id):s.add(id); render()}
-function selAll(){const k=TAB,a=arrOf(k),s=SEL[k];
-  if(a.length&&s.size===a.length)s.clear(); else a.forEach(x=>s.add(x.id));
+function visOf(k){
+  const arr=arrOf(k), Q=(typeof SRCH==='string'?SRCH:'').toLowerCase();
+  return Q?arr.filter(x=>((x.title||'')+' '+(x.up||'')).toLowerCase().includes(Q)):arr;
+}
+function selAll(){const k=TAB,a=visOf(k),s=SEL[k];
+  const all=a.length&&a.every(x=>s.has(x.id));
+  if(all)a.forEach(x=>s.delete(x.id)); else a.forEach(x=>s.add(x.id));
   render()}
 function clearList(){
   const k=TAB, a=arrOf(k); if(!a.length)return;
@@ -2422,6 +2452,7 @@ function render(){
     ('已登录：'+S.uname+'　音质：高'):'未登录，当前标准音质。建议登录（扫码或粘贴），登录后自动换高音质。';
   document.getElementById('qbadge').textContent=S.logged?'高音质':'标准音质';
   document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('on',b.dataset.m===S.mode));
+  modeLabel();
   klShow();
   renderList();
 }
@@ -2432,7 +2463,10 @@ function renderList(){
   document.getElementById('tb_favs').classList.toggle('on',base==='favs');
   document.getElementById('nq').textContent='('+(S.queue||[]).length+')';
   document.getElementById('nf').textContent='('+(S.favs||[]).length+')';
-  document.getElementById('ltitle').textContent=VIEWS[k].n+(sel.size?'　已选 '+sel.size:'');
+  const _ab=document.getElementById('allbtn');
+  if(_ab){const _all=visOf(k), _allOn=_all.length&&_all.every(x=>sel.has(x.id));
+    _ab.textContent=sel.size?(_allOn?'取消全选':('全选 '+sel.size)):'全选';
+    _ab.classList.toggle('on',sel.size>0)}
   const Q=(typeof SRCH==='string'?SRCH:'').toLowerCase();
   const vis=Q?arr.filter(x=>((x.title||'')+' '+(x.up||'')).toLowerCase().includes(Q)):arr;
   document.getElementById('allbtn').classList.toggle('on',vis.length>0&&vis.every(x=>sel.has(x.id)));
@@ -2571,6 +2605,20 @@ function loadLyric(){
     +'&netid='+encodeURIComponent(c.netid||'')+'&title='+encodeURIComponent(c.title||''))
     .then(r=>r.json()).then(r=>{LYR=r.lines||[];paintLyr()}).catch(()=>{});
 }
+function lyrCal(){
+  const c=S.cur;
+  if(!c){document.getElementById('lyr').innerHTML='<div class="lyrline">还没有在播放的歌</div>';return}
+  LYKEY=''; LYR=[];
+  document.getElementById('lyr').innerHTML='<div class="lyrline">重新加载歌词…</div>';
+  fetch('/api/lyric?refresh=1&src='+(LYRSRC||'auto')+'&bvid='+encodeURIComponent(c.bvid||'')
+    +'&cid='+(c.cid||0)+'&netid='+encodeURIComponent(c.netid||'')+'&title='+encodeURIComponent(c.title||''))
+    .then(r=>r.json()).then(r=>{
+      LYKEY=(c.netid?('ne:'+c.netid):((c.bvid||'')+':'+(c.cid||0)));
+      LYR=r.lines||[]; paintLyr();
+      const box=document.getElementById('lyr');
+      if(!LYR.length)box.innerHTML='<div class="lyrline">这首歌还是没找到歌词</div>';
+    }).catch(()=>{document.getElementById('lyr').innerHTML='<div class="lyrline">加载失败，稍后再试</div>'});
+}
 function paintLyr(){
   const box=document.getElementById('lyr');
   if(!LYR.length){
@@ -2643,7 +2691,24 @@ function buildRow(it,n,k){
 }
 function load(){fetch('/api/state').then(r=>r.json()).then(s=>{S=s;LASTLOAD=Date.now();render()})}
 document.querySelectorAll('#modes button').forEach(b=>{
-  b.onclick=()=>api('/api/mode',{mode:b.dataset.m}).then(load)});
+  b.onclick=()=>{modePopClose();api('/api/mode',{mode:b.dataset.m}).then(load)}});
+const MODEN={list:'列表循环',single:'单曲循环',shuffle:'随机',once:'顺序一次'};
+function modeLabel(){
+  const b=document.getElementById('mbtn'); if(!b)return;
+  b.textContent=(MODEN[S.mode]||'列表循环')+' ▾';
+}
+function modePop(e){
+  if(e)e.stopPropagation();
+  const p=document.getElementById('modes'); if(!p)return;
+  p.classList.toggle('open'); modeLabel();
+}
+function modePopClose(){const p=document.getElementById('modes'); if(p)p.classList.remove('open')}
+document.addEventListener('click',e=>{
+  const p=document.getElementById('modes');
+  if(p&&p.classList.contains('open')&&!p.contains(e.target)&&e.target.id!=='mbtn')modePopClose();
+});
+function sheetOpen(){const d=document.getElementById('sheet'); if(d)d.classList.remove('hide')}
+function sheetClose(){const d=document.getElementById('sheet'); if(d)d.classList.add('hide')}
 const CCTXT={keep:'全部保留：永不自动删，缓存会一直变大',
  lru:'只留最近用的 N 首，正在放和下一首永远保留（推荐）',
  after:'每首播完就删掉它的文件，再听得重新下载',
