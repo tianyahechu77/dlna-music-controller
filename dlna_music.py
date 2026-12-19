@@ -57,6 +57,7 @@ ENG = {
     "uname": "",
     "quality": "auto",       # auto | high | std
     "dl": None,              # 下载进度 {got,tot}
+    "cache": {"mode": "lru", "n": 12, "cap": 3000},   # keep|after|lru|cap
 }
 
 AUTHD = {"SESSDATA": "", "bili_jct": "", "DedeUserID": ""}
@@ -75,6 +76,7 @@ def load():
         ENG["mode"] = d.get("mode", "list")
         ENG["index"] = d.get("index", -1)
         ENG["quality"] = d.get("quality", "auto")
+        ENG["cache"] = d.get("cache") or {"mode": "lru", "n": 12, "cap": 3000}
     except Exception:
         pass
     try:
@@ -88,7 +90,8 @@ def save():
     with LOCK:
         d = {"queue": ENG["queue"], "favs": ENG["favs"],
              "qtrash": ENG["qtrash"], "ftrash": ENG["ftrash"],
-             "mode": ENG["mode"], "index": ENG["index"], "quality": ENG["quality"]}
+             "mode": ENG["mode"], "index": ENG["index"], "quality": ENG["quality"],
+             "cache": ENG.get("cache") or {}}
         tmp = DATA + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
@@ -900,20 +903,132 @@ def fmt(s):
     return "%d:%02d" % (s // 60, s % 60)
 
 
-def gc_cache(keep=14):
-    with LOCK:
-        items = list(ENG["queue"]) + list(ENG["favs"])
-    keep_names = {os.path.basename(cache_path(it)) for it in items}
+CCDEF = {"mode": "lru", "n": 12, "cap": 3000}
+CC_MODES = ("keep", "lru", "after", "cap")
+
+
+def cc_cfg():
+    """缓存策略：keep 全留 | lru 留最近 n 首 | after 播完即删 | cap 超 cap(MB) 删旧的"""
+    c = dict(CCDEF)
+    src = ENG.get("cache") or {}
+    if src.get("mode") in CC_MODES:
+        c["mode"] = src["mode"]
+    for k, lo, hi in (("n", 1, 300), ("cap", 200, 40000)):
+        try:
+            c[k] = max(lo, min(hi, int(src.get(k))))
+        except Exception:
+            pass
+    return c
+
+
+def cache_files():
+    """缓存里的成品文件，按最近使用(mtime)从新到旧"""
+    out = []
     try:
         for fn in os.listdir(CACHE):
-            if fn.endswith(".mp4") or fn.endswith(".part"):
-                if fn not in keep_names:
-                    try:
-                        os.remove(os.path.join(CACHE, fn))
-                    except Exception:
-                        pass
+            if not (fn.endswith(".mp4") or fn.endswith(".bin")):
+                continue
+            p = os.path.join(CACHE, fn)
+            try:
+                st = os.stat(p)
+            except Exception:
+                continue
+            out.append((fn, p, st.st_mtime, st.st_size))
     except Exception:
         pass
+    out.sort(key=lambda x: x[2], reverse=True)
+    return out
+
+
+def cache_stats():
+    fs = cache_files()
+    mb = round(sum(x[3] for x in fs) / 1048576.0, 1)
+    free = None
+    try:
+        free = round(shutil.disk_usage(CACHE).free / 1048576.0, 0)
+    except Exception:
+        pass
+    return {"ok": True, "files": len(fs), "mb": mb, "free_mb": free, "cfg": cc_cfg()}
+
+
+def gc_cache(prev=None):
+    """按当前策略清理缓存。prev=刚播完那首的文件名；正在放/下一首永远不删。"""
+    c = cc_cfg()
+    protect = set()
+    with LOCK:
+        q, idx = ENG["queue"], ENG.get("index", -1)
+        if 0 <= idx < len(q):
+            try:
+                protect.add(os.path.basename(cache_path(q[idx])))
+            except Exception:
+                pass
+            if ENG.get("mode") != "single" and idx + 1 < len(q):
+                try:
+                    protect.add(os.path.basename(cache_path(q[idx + 1])))
+                except Exception:
+                    pass
+    fs = cache_files()
+    removed, freed = 0, 0
+
+    def rm(p):
+        nonlocal removed, freed
+        try:
+            sz = os.path.getsize(p)
+        except Exception:
+            sz = 0
+        try:
+            os.remove(p)
+            removed += 1
+            freed += sz
+        except Exception:
+            pass
+
+    # 半截文件：超过 1 小时没人动的 .part
+    try:
+        for fn in os.listdir(CACHE):
+            if fn.endswith(".part"):
+                p = os.path.join(CACHE, fn)
+                try:
+                    if time.time() - os.path.getmtime(p) > 3600:
+                        rm(p)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 正在放/下一首刷新 mtime，让"最近使用"排序准
+    for fn, p, mt, sz in fs:
+        if fn in protect:
+            try:
+                os.utime(p, None)
+            except Exception:
+                pass
+
+    if c["mode"] == "after":
+        for fn, p, mt, sz in fs:
+            if fn not in protect:
+                rm(p)
+    elif c["mode"] == "lru":
+        kept = [x for x in fs if x[0] in protect]
+        rest = [x for x in fs if x[0] not in protect]
+        room = max(0, int(c["n"]) - len(kept))
+        for fn, p, mt, sz in rest[room:]:
+            rm(p)
+    elif c["mode"] == "cap":
+        total = sum(x[3] for x in fs) / 1048576.0
+        cap = float(c["cap"])
+        for fn, p, mt, sz in fs:
+            if total <= cap:
+                break
+            if fn in protect:
+                continue
+            rm(p)
+            total -= sz / 1048576.0
+    # keep：只清半截文件，成品一个不删
+
+    out = cache_stats()
+    out.update({"removed": removed, "freed_mb": round(freed / 1048576.0, 1)})
+    return out
 
 
 # ---------------------------------------------------------------- 扫码登录
@@ -1012,6 +1127,12 @@ class Engine(threading.Thread):
                 ENG["msg"] = "待播放歌单是空的"
                 return
             index = max(0, min(len(ENG["queue"]) - 1, index))
+            prevfn = None
+            if 0 <= ENG["index"] < len(ENG["queue"]) and ENG["index"] != index:
+                try:
+                    prevfn = os.path.basename(cache_path(ENG["queue"][ENG["index"]]))
+                except Exception:
+                    prevfn = None
             ENG["index"] = index
             item = dict(ENG["queue"][index])
         ENG["msg"] = "正在准备：%s" % item["title"]
@@ -1030,7 +1151,7 @@ class Engine(threading.Thread):
         save()
         self.do_prefetch()
         try:
-            gc_cache()
+            gc_cache(prev=prevfn)
         except Exception:
             pass
 
@@ -1263,7 +1384,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
-            "quality": ENG["quality"], "dl": ENG.get("dl"),
+            "quality": ENG["quality"], "dl": ENG.get("dl"), "cache": cc_cfg(),
         }
 
     def do_GET(self):
@@ -1309,6 +1430,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if p.startswith("/f/"):
             self._file(os.path.join(CACHE, os.path.basename(p[3:])), "audio/mp4")
+            return
+        if p == "/api/cache":
+            try:
+                self._json(cache_stats())
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
             return
         if p == "/api/device":
             self._json({"cands": [{"ip": c[0], "name": c[1]} for c in ssdp_find(2.5)]})
@@ -1479,6 +1606,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     n = len(src)
                 move_to_trash(ln, [x["id"] for x in src])
                 self._json({"ok": True, "moved": n}); return
+            if p == "/api/cache":
+                c = cc_cfg()
+                if body.get("mode") in CC_MODES:
+                    c["mode"] = body["mode"]
+                for k in ("n", "cap"):
+                    if body.get(k) is not None:
+                        try:
+                            c[k] = int(body[k])
+                        except Exception:
+                            pass
+                with LOCK:
+                    ENG["cache"] = c
+                save()
+                try:
+                    self._json(gc_cache())
+                except Exception as e:
+                    self._json({"ok": False, "error": str(e)})
+                return
             if p == "/api/mode":
                 m = body.get("mode")
                 if m in ("list", "single", "shuffle", "once"):
@@ -1705,6 +1850,9 @@ input[type=text]:focus{border-color:var(--red)}
 .modes button{flex:1;min-width:70px;padding:8px 2px;font-size:12.5px;border-radius:8px;
  border:1px solid #d8cfbd;background:#fff;color:var(--grey)}
 .modes button.on{background:var(--red);color:#fff;border-color:var(--red);font-weight:600}
+.ccf{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#6b665c;white-space:nowrap}
+.ccf input{width:62px;padding:5px 8px;font-size:12.5px;border:1px solid #d8cfbd;border-radius:8px;
+ background:#fffdf8;color:#4a4034;outline:none;-webkit-appearance:none}
 .tabs{display:flex;gap:8px;margin-bottom:9px}
 .tabs button{flex:1;padding:9px 0;border-radius:9px;border:1px solid #d8cfbd;background:#fff;
  color:var(--grey);font-size:13.5px;font-weight:600}
@@ -1732,8 +1880,8 @@ li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
 .lbar .sel{font-size:12.5px;padding:6px 12px;border:1px solid #d8cfbd;background:#fbf6ec;
  color:#6b665c;border-radius:9px;flex:none}
 .lbar .sel.on{background:#8c1f28;color:#fff;border-color:#8c1f28}
-.lbar .mid{flex:none;text-align:right;font-size:11px;color:#b3a894;white-space:nowrap;overflow:hidden;max-width:38%}
-.lbar .srch{flex:1;min-width:0;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
+.lbar .mid{flex:1 1 auto;min-width:0;text-align:right;font-size:11px;color:#b3a894;white-space:nowrap;overflow:hidden}
+.lbar .srch{flex:0 1 50%;min-width:0;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
  background:#fffdf8;border-radius:9px;color:#4a4034;outline:none;-webkit-appearance:none}
 /* 悬浮批量操作条 */
 .floatbar{position:sticky;top:6px;z-index:30;display:flex;gap:12px;justify-content:center;
@@ -1932,14 +2080,30 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 </div>
 
 <div class="card">
+  <h2>缓存（本机文件） <span class="badge" id="ccbadge"></span></h2>
+  <div class="modes" id="ccmodes">
+    <button data-c="lru">留最近N首</button>
+    <button data-c="after">播完即删</button>
+    <button data-c="cap">容量上限</button>
+    <button data-c="keep">全部保留</button>
+  </div>
+  <div class="row" style="margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
+    <span class="ccf">留 <input id="ccn" type="number" min="1" max="300" inputmode="numeric"> 首</span>
+    <span class="ccf">上限 <input id="cccap" type="number" min="200" max="40000" step="100" inputmode="numeric"> MB</span>
+    <button class="btn ghost mini" onclick="ccSave()">保存并清理</button>
+  </div>
+  <div class="tip" id="cctip"></div>
+</div>
+
+<div class="card">
   <div class="tabs">
     <button id="tb_queue" class="on" onclick="tab('queue')">待播放 <span id="nq"></span></button>
     <button id="tb_favs" onclick="tab('favs')">收藏 <span id="nf"></span></button>
   </div>
   <div class="lbar">
     <button class="sel" id="allbtn" onclick="selAll()">全选</button>
-    <span class="mid" id="ltitle"></span>
     <input id="srch" class="srch" placeholder="搜索歌名 / UP" oninput="SRCH=this.value.trim();renderList()">
+    <span class="mid" id="ltitle"></span>
   </div>
   <div class="floatbar hide" id="floatbar">
     <button id="fbA" class="del">删除</button>
@@ -2341,6 +2505,26 @@ function buildRow(it,n,k){
 function load(){fetch('/api/state').then(r=>r.json()).then(s=>{S=s;LASTLOAD=Date.now();render()})}
 document.querySelectorAll('#modes button').forEach(b=>{
   b.onclick=()=>api('/api/mode',{mode:b.dataset.m}).then(load)});
+const CCTXT={keep:'全部保留：永不自动删，缓存会一直变大',
+ lru:'只留最近用的 N 首，正在放和下一首永远保留（推荐）',
+ after:'每首播完就删掉它的文件，再听得重新下载',
+ cap:'总量超过上限就删最久没用的，直到降到上限以下'};
+function ccShow(st){
+  const c=(st&&st.cfg)||S.cache||{mode:'lru',n:12,cap:3000};
+  document.querySelectorAll('#ccmodes button').forEach(b=>b.classList.toggle('on',b.dataset.c===c.mode));
+  document.getElementById('ccn').value=c.n||12;
+  document.getElementById('cccap').value=c.cap||3000;
+  document.getElementById('ccbadge').textContent=st?((st.files||0)+' 个 / '+(st.mb||0)+' MB'):'';
+  document.getElementById('cctip').textContent=(CCTXT[c.mode]||'')
+    +(st&&st.free_mb!=null?('　剩余 '+st.free_mb+' MB'):'')
+    +(st&&st.removed?('　已清理 '+st.removed+' 个 / '+st.freed_mb+' MB'):'');
+}
+function ccLoad(){fetch('/api/cache').then(r=>r.json()).then(st=>{S.cache=st.cfg;ccShow(st)})}
+function ccSet(m){api('/api/cache',{mode:m}).then(st=>{S.cache=st.cfg;ccShow(st)})}
+function ccSave(){api('/api/cache',{n:parseInt(document.getElementById('ccn').value)||12,
+ cap:parseInt(document.getElementById('cccap').value)||3000}).then(st=>{S.cache=st.cfg;ccShow(st)})}
+document.querySelectorAll('#ccmodes button').forEach(b=>{b.onclick=()=>ccSet(b.dataset.c)});
+ccLoad();
 document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter')add('queue')});
 bindSleep();
 let qrt=null;
