@@ -56,6 +56,7 @@ ENG = {
     "device": "",
     "uname": "",
     "quality": "auto",       # auto | high | std
+    "dl": None,              # 下载进度 {got,tot}
 }
 
 AUTHD = {"SESSDATA": "", "bili_jct": "", "DedeUserID": ""}
@@ -281,8 +282,20 @@ def _dy_follow(u, maxhop=6):
             continue
         except Exception:
             return ""
-        m = (re.search(r'"aweme_id"\s*:\s*"(\d+)"', body) or re.search(r"video/(\d{6,})", body)
-             or re.search(r"modal_id=(\d{6,})", body))
+        try:
+            fin = r.geturl() or ""
+        except Exception:
+            fin = ""
+        m = (re.search(r"/video/(\d{6,})", fin) or re.search(r"modal_id=(\d{6,})", fin))
+        if m:
+            return m.group(1)
+        blob = body                       # 正文只认 _ROUTER_DATA，避免抓到推荐流里别人的视频
+        rd = re.search(r"_ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", body, re.S)
+        if rd:
+            blob = rd.group(1)
+        m = (re.search(r'"aweme_id"\s*:\s*"(\d{6,})"', blob)
+             or re.search(r"video/(\d{6,})", blob)
+             or re.search(r"modal_id=(\d{6,})", blob))
         return m.group(1) if m else ""
     return ""
 
@@ -474,19 +487,31 @@ def ensure_file(item):
                 if os.path.exists(tmp):
                     os.remove(tmp)
                 continue
+            tot = 0
+            try:
+                tot = int(r.headers.get("Content-Length") or 0)
+            except Exception:
+                tot = 0
+            got = 0
+            ENG["dl"] = {"got": 0, "tot": tot}
             with open(tmp, "wb") as f:
                 while True:
                     c = r.read(131072)
                     if not c:
                         break
                     f.write(c)
+                    got += len(c)
+                    if got % 2097152 < 131072:
+                        ENG["dl"] = {"got": got, "tot": tot}
             if os.path.getsize(tmp) < 40960:
                 os.remove(tmp)
                 last = "文件过小(%d)" % os.path.getsize(tmp)
                 continue
+            ENG["dl"] = None
             os.replace(tmp, p)
             return p
         except Exception as e:
+            ENG["dl"] = None
             last = str(e)
             try:
                 if os.path.exists(tmp):
@@ -1238,7 +1263,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
-            "quality": ENG["quality"],
+            "quality": ENG["quality"], "dl": ENG.get("dl"),
         }
 
     def do_GET(self):
@@ -1707,8 +1732,9 @@ li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
 .lbar .sel{font-size:12.5px;padding:6px 12px;border:1px solid #d8cfbd;background:#fbf6ec;
  color:#6b665c;border-radius:9px;flex:none}
 .lbar .sel.on{background:#8c1f28;color:#fff;border-color:#8c1f28}
-.lbar .mid{flex:1;text-align:center;font-size:11.5px;color:#b3a894;overflow:hidden;
- white-space:nowrap;text-overflow:ellipsis}
+.lbar .mid{flex:none;text-align:right;font-size:11px;color:#b3a894;white-space:nowrap;overflow:hidden;max-width:38%}
+.lbar .srch{flex:1;min-width:0;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
+ background:#fffdf8;border-radius:9px;color:#4a4034;outline:none;-webkit-appearance:none}
 /* 悬浮批量操作条 */
 .floatbar{position:sticky;top:6px;z-index:30;display:flex;gap:12px;justify-content:center;
  padding:9px;margin:0 0 8px;background:rgba(255,253,248,.97);border:1px solid #ece3d2;
@@ -1770,7 +1796,7 @@ header .sub{font-size:12px;color:#8a7c66}
 .lyr{max-height:120px;overflow-y:auto;text-align:center;line-height:2.0;font-size:13px;
  color:#a2957f;scroll-behavior:smooth}
 .lyr .lyrline{padding:1px 4px}
-.lyr .lyrline.on{color:#8c1f28;font-weight:600;font-size:14px}
+.lyr .lyrline.on{color:#8c1f28;font-weight:700;font-size:calc(var(--ls,15px) + 3px)}
 li .ckbox{width:30px;height:34px;border:0;background:transparent;margin-right:2px}
 li .ckbox b{display:flex;align-items:center;justify-content:center;width:17px;height:17px;
  border:1.5px solid #d9cdb6;border-radius:5px;background:#fffdf8;color:transparent;
@@ -1821,8 +1847,8 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
  border:1px solid #cfc3ab;box-sizing:border-box}
 .swatch.on{outline:2px solid #8c1f28;outline-offset:1px}
 .lyr{position:relative}
-.lyrline{font-size:var(--ls,15px);font-weight:var(--lw,400);color:var(--lc,#4a4034)}
-.lyrline.on{font-size:calc(var(--ls,15px) + 1px)}
+.lyrline{font-size:var(--ls,15px);font-weight:var(--lw,400);color:var(--lc,#4a4034);opacity:.6}
+.lyrline.on{opacity:1;font-size:calc(var(--ls,15px) + 3px)}
 /* ---- v8 end ---- */
 </style></head><body>
 <header>
@@ -1870,7 +1896,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 
 <div class="card">
   <h2>添加音乐</h2>
-  <input type="text" id="inp" placeholder="粘贴 B站 / 抖音 / 网易云 链接或分享文本">
+  <input type="text" id="inp" placeholder="粘贴 B站 / 抖音 链接或分享文本">
   <div class="row">
     <button class="btn" style="flex:1" onclick="add('queue')">加入待播放</button>
     <button class="btn ghost" style="flex:1" onclick="add('favs')">加入收藏</button>
@@ -1913,7 +1939,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   <div class="lbar">
     <button class="sel" id="allbtn" onclick="selAll()">全选</button>
     <span class="mid" id="ltitle"></span>
-    <button class="sel" id="clrbtn" onclick="clearList()">清空</button>
+    <input id="srch" class="srch" placeholder="搜索歌名 / UP" oninput="SRCH=this.value.trim();renderList()">
   </div>
   <div class="floatbar hide" id="floatbar">
     <button id="fbA" class="del">删除</button>
@@ -1928,7 +1954,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 <script src="/qrcode.js"></script>
 <script>
 let S={queue:[],favs:[],qtrash:[],ftrash:[],index:-1,mode:'list',playing:false,paused:false,pos:'00:00:00',dur:'0:00'};
-let TAB='queue', volTouched=false, SWIPING=false;
+let TAB='queue', volTouched=false, SWIPING=false, SRCH='';
 const VIEWS={queue:{n:'待播放',empty:'还没有待播放的歌'},favs:{n:'收藏',empty:'收藏夹是空的'},
  qtrash:{n:'待播放回收站',empty:'待播放回收站是空的'},ftrash:{n:'收藏回收站',empty:'收藏回收站是空的'}};
 /* 滑动动作：right=手指从左往右划，left=从右往左划 */
@@ -2081,7 +2107,13 @@ function render(){
   document.getElementById('tp').textContent=fm(p);
   document.getElementById('td').textContent=fm(d);
   document.getElementById('pp').textContent=S.playing?'暂停':(S.paused?'继续':'播放');
-  document.getElementById('msg').textContent=S.msg||'';
+  (function(){
+    const d=S.dl, el=document.getElementById('msg');
+    if(d&&(d.got||d.tot)){
+      el.textContent='下载中 '+(d.tot?Math.round(d.got/d.tot*100)+'%　':'')
+        +Math.round(d.got/1048576)+(d.tot?' / '+Math.round(d.tot/1048576):'')+' MB';
+    } else el.textContent=S.msg||'';
+  })();
   if(S.volume!=null&&!volTouched){document.getElementById('vol').value=S.volume;
     document.getElementById('volv').textContent=S.volume}
   document.getElementById('logintip').textContent=S.logged?
@@ -2098,10 +2130,9 @@ function renderList(){
   document.getElementById('nq').textContent='('+(S.queue||[]).length+')';
   document.getElementById('nf').textContent='('+(S.favs||[]).length+')';
   document.getElementById('ltitle').textContent=VIEWS[k].n+(sel.size?'　已选 '+sel.size:'');
-  document.getElementById('allbtn').classList.toggle('on',arr.length>0&&sel.size===arr.length);
-  const cb=document.getElementById('clrbtn');
-  cb.textContent=clrArm?'确定清空？':(inTrash?'清空回收站':'清空');
-  cb.classList.toggle('on',!!clrArm);
+  const Q=(typeof SRCH==='string'?SRCH:'').toLowerCase();
+  const vis=Q?arr.filter(x=>((x.title||'')+' '+(x.up||'')).toLowerCase().includes(Q)):arr;
+  document.getElementById('allbtn').classList.toggle('on',vis.length>0&&vis.every(x=>sel.has(x.id)));
   document.getElementById('trashbtn').textContent
     =inTrash?('← 返回'+(k==='qtrash'?'待播放':'收藏')+'列表')
     :('回收站 ('+(k==='queue'?(S.qtrash||[]).length:(S.ftrash||[]).length)+')');
@@ -2116,12 +2147,12 @@ function renderList(){
       A.onclick=()=>bulk('purge');B.onclick=()=>bulk('restore')}
   }else fb.classList.add('hide');
   const ul=document.getElementById('list');ul.innerHTML='';
-  if(!arr.length){
+  if(!vis.length){
     ul.innerHTML='<li style="justify-content:center;color:#8a8378;font-size:13px;padding:18px 0">'
-      +VIEWS[k].empty+'</li>';
+      +(Q?'没有匹配「'+SRCH+'」的歌':VIEWS[k].empty)+'</li>';
     return;
   }
-  for(let n=0;n<arr.length;n++)ul.appendChild(buildRow(arr[n],n,k));
+  for(let n=0;n<vis.length;n++)ul.appendChild(buildRow(vis[n],n,k));
   loadLyric(); tickLyr();
 }
 
@@ -2261,10 +2292,11 @@ function curSec(){
   if(S.playing&&!S.paused&&LASTLOAD) base+=(Date.now()-LASTLOAD)/1000;
   return base;
 }
+const LYRLEAD=2;          // 歌词提前量（秒）
 function tickLyr(force){
   const box=document.getElementById('lyr');
   if(!LYR.length||(!LYRAUTO&&!force))return;
-  const t=curSec();
+  const t=curSec()+LYRLEAD;
   let k=-1;
   for(let i=0;i<LYR.length;i++){if(LYR[i][0]<=t)k=i;else break}
   if(!force&&String(k)===box.dataset.cur)return;
