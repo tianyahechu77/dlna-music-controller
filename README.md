@@ -225,6 +225,15 @@ data.json / cache/      运行时生成（不进 git）
 auth.json               B站 Cookie（不进 git，勿外传）
 ```
 
+## 第三方组件
+
+| 组件 | 用途 | 许可 |
+|---|---|---|
+| [qrcode.js](https://github.com/davidshimjs/qrcodejs)（Kazuhiko Arase） | 离线生成登录二维码 | MIT |
+| `t2s.json`（取自 [OpenCC](https://github.com/BYVoid/OpenCC) 的 TSCharacters 表） | 歌词繁转简 | Apache-2.0 |
+
+两者都只是数据/单文件，没有构建步骤。
+
 ## 许可与免责
 
 MIT。**仅供个人自用**：音源来自各平台，请遵守对应平台服务条款，不要用于分发或商业用途。
