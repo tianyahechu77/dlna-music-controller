@@ -3,9 +3,12 @@ auth.json
 device.json
 lyric.json
 srv.log
+config.json
+douyin.cookies
 cache/
 __pycache__/
 *.pyc
-
+*.log
 pylibs/
 *.whl
+_test_*.bat

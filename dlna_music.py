@@ -58,6 +58,7 @@ ENG = {
     "quality": "auto",       # auto | high | std
     "dl": None,              # 下载进度 {got,tot}
     "cache": {"mode": "lru", "n": 12, "cap": 3000},   # keep|after|lru|cap
+    "keepalive": {"mode": "auto", "idle": 120},         # auto|always|off
 }
 
 AUTHD = {"SESSDATA": "", "bili_jct": "", "DedeUserID": ""}
@@ -77,6 +78,7 @@ def load():
         ENG["index"] = d.get("index", -1)
         ENG["quality"] = d.get("quality", "auto")
         ENG["cache"] = d.get("cache") or {"mode": "lru", "n": 12, "cap": 3000}
+        ENG["keepalive"] = d.get("keepalive") or {"mode": "auto", "idle": 120}
     except Exception:
         pass
     try:
@@ -91,7 +93,8 @@ def save():
         d = {"queue": ENG["queue"], "favs": ENG["favs"],
              "qtrash": ENG["qtrash"], "ftrash": ENG["ftrash"],
              "mode": ENG["mode"], "index": ENG["index"], "quality": ENG["quality"],
-             "cache": ENG.get("cache") or {}}
+             "cache": ENG.get("cache") or {},
+             "keepalive": ENG.get("keepalive") or {}}
         tmp = DATA + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
@@ -921,6 +924,107 @@ def cc_cfg():
     return c
 
 
+# ---------------------------------------------------------------- 保活（按需唤醒锁）
+# 判据只用实测信号：/f/ 有请求 = 真在供流；ENG.dl 非空 = 真在下载。
+# 两者都没有、或已过 idle 秒没人拉流 -> 立刻释放，绝不常驻。
+KL_NAME = os.environ.get("MUSIC_KL_NAME", "zuk-music")
+KL_LOCK = "/sys/power/wake_lock"
+KL_UNLOCK = "/sys/power/wake_unlock"
+KLDEF = {"mode": "auto", "idle": 120}          # auto 按需 | always 常开 | off 关闭
+KL = {"on": False, "since": 0.0, "last_stream": 0.0, "on_count": 0, "err": "", "why": ""}
+
+
+def kl_cfg():
+    c = dict(KLDEF)
+    src = ENG.get("keepalive") or {}
+    if src.get("mode") in ("auto", "always", "off"):
+        c["mode"] = src["mode"]
+    try:
+        c["idle"] = max(30, min(3600, int(src.get("idle"))))
+    except Exception:
+        pass
+    return c
+
+
+def kl_avail():
+    if os.name == "nt":
+        return True                      # Windows：走 SetThreadExecutionState
+    try:
+        return os.access(KL_LOCK, os.W_OK) and os.access(KL_UNLOCK, os.W_OK)
+    except Exception:
+        return False
+
+
+def _win_keep_awake(on):
+    """Windows：阻止系统睡眠/息屏（SetThreadExecutionState 是本线程生效，故由引擎线程调）"""
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+    except Exception:
+        return False
+
+
+def kl_apply(on, why=""):
+    """写 wake_lock/wake_unlock；幂等；失败只记 err 不抛"""
+    if on == KL["on"]:
+        if why:
+            KL["why"] = why
+        return KL["on"]
+    try:
+        if os.name == "nt":
+            if not _win_keep_awake(on):
+                raise OSError("SetThreadExecutionState 失败")
+        else:
+            with open(KL_LOCK if on else KL_UNLOCK, "w") as f:
+                f.write(KL_NAME + "\n")
+        KL["on"] = on
+        KL["since"] = time.time() if on else 0.0
+        if on:
+            KL["on_count"] += 1
+        KL["err"] = ""
+        KL["why"] = why
+    except Exception as e:
+        KL["err"] = str(e)[:90]
+    return KL["on"]
+
+
+def kl_mark_stream():
+    KL["last_stream"] = time.time()
+
+
+def kl_state():
+    c = kl_cfg()
+    now = time.time()
+    return {"mode": c["mode"], "idle": c["idle"], "on": KL["on"],
+            "held_s": int(now - KL["since"]) if (KL["on"] and KL["since"]) else 0,
+            "idle_s": int(now - KL["last_stream"]) if KL["last_stream"] else -1,
+            "plays": KL["on_count"], "why": KL["why"],
+            "available": kl_avail(), "lock": KL_NAME, "err": KL["err"]}
+
+
+def kl_tick():
+    """每秒一次：只在需要时持有，不需要立刻释放"""
+    c = kl_cfg()
+    if c["mode"] == "off":
+        kl_apply(False, "已关闭")
+        return
+    if c["mode"] == "always":
+        kl_apply(True, "常开")
+        return
+    if not kl_avail():
+        return
+    now = time.time()
+    if ENG.get("dl"):
+        kl_apply(True, "下载中")
+        return
+    if ENG.get("playing") and KL["last_stream"] and (now - KL["last_stream"] <= c["idle"]):
+        kl_apply(True, "推流中")
+        return
+    kl_apply(False, "音箱已停" if ENG.get("playing") else "未播放")
+
+
 def cache_files():
     """缓存里的成品文件，按最近使用(mtime)从新到旧"""
     out = []
@@ -1118,6 +1222,10 @@ class Engine(threading.Thread):
                     self.monitor()
                 except Exception as e:
                     ENG["msg"] = "监控异常：%s" % e
+            try:
+                kl_tick()
+            except Exception:
+                pass
 
     def do_play_index(self, index=None):
         with LOCK:
@@ -1385,6 +1493,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
             "quality": ENG["quality"], "dl": ENG.get("dl"), "cache": cc_cfg(),
+            "keepalive": kl_state(),
         }
 
     def do_GET(self):
@@ -1426,10 +1535,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": False, "msg": "轮询失败：%s" % e})
             return
         if p.startswith("/f/") and p.endswith(".bin"):
+            kl_mark_stream()
             self._file(os.path.join(CACHE, os.path.basename(p)), "audio/mpeg")
             return
         if p.startswith("/f/"):
+            kl_mark_stream()
             self._file(os.path.join(CACHE, os.path.basename(p[3:])), "audio/mp4")
+            return
+        if p == "/api/keepalive":
+            self._json(kl_state())
             return
         if p == "/api/cache":
             try:
@@ -1624,6 +1738,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except Exception as e:
                     self._json({"ok": False, "error": str(e)})
                 return
+            if p == "/api/keepalive":
+                c = kl_cfg()
+                if body.get("mode") in ("auto", "always", "off"):
+                    c["mode"] = body["mode"]
+                if body.get("idle") is not None:
+                    try:
+                        c["idle"] = int(body["idle"])
+                    except Exception:
+                        pass
+                with LOCK:
+                    ENG["keepalive"] = c
+                save()
+                kl_tick()
+                self._json(kl_state()); return
             if p == "/api/mode":
                 m = body.get("mode")
                 if m in ("list", "single", "shuffle", "once"):
@@ -1881,7 +2009,7 @@ li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
  color:#6b665c;border-radius:9px;flex:none}
 .lbar .sel.on{background:#8c1f28;color:#fff;border-color:#8c1f28}
 .lbar .mid{flex:1 1 auto;min-width:0;text-align:right;font-size:11px;color:#b3a894;white-space:nowrap;overflow:hidden}
-.lbar .srch{flex:0 1 50%;min-width:0;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
+.lbar .srch{flex:0 1 25%;min-width:76px;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
  background:#fffdf8;border-radius:9px;color:#4a4034;outline:none;-webkit-appearance:none}
 /* 悬浮批量操作条 */
 .floatbar{position:sticky;top:6px;z-index:30;display:flex;gap:12px;justify-content:center;
@@ -2096,13 +2224,23 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 </div>
 
 <div class="card">
+  <h2>保活（防音箱播到一半掉线） <span class="badge" id="klbadge"></span></h2>
+  <div class="modes" id="klmodes">
+    <button data-k="auto">按需</button>
+    <button data-k="always">常开</button>
+    <button data-k="off">关闭</button>
+  </div>
+  <div class="tip" id="kltip"></div>
+</div>
+
+<div class="card">
   <div class="tabs">
     <button id="tb_queue" class="on" onclick="tab('queue')">待播放 <span id="nq"></span></button>
     <button id="tb_favs" onclick="tab('favs')">收藏 <span id="nf"></span></button>
   </div>
   <div class="lbar">
     <button class="sel" id="allbtn" onclick="selAll()">全选</button>
-    <input id="srch" class="srch" placeholder="搜索歌名 / UP" oninput="SRCH=this.value.trim();renderList()">
+    <input id="srch" class="srch" placeholder="搜歌名" oninput="SRCH=this.value.trim();renderList()">
     <span class="mid" id="ltitle"></span>
   </div>
   <div class="floatbar hide" id="floatbar">
@@ -2284,6 +2422,7 @@ function render(){
     ('已登录：'+S.uname+'　音质：高'):'未登录，当前标准音质。建议登录（扫码或粘贴），登录后自动换高音质。';
   document.getElementById('qbadge').textContent=S.logged?'高音质':'标准音质';
   document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('on',b.dataset.m===S.mode));
+  klShow();
   renderList();
 }
 function renderList(){
@@ -2524,6 +2663,18 @@ function ccSet(m){api('/api/cache',{mode:m}).then(st=>{S.cache=st.cfg;ccShow(st)
 function ccSave(){api('/api/cache',{n:parseInt(document.getElementById('ccn').value)||12,
  cap:parseInt(document.getElementById('cccap').value)||3000}).then(st=>{S.cache=st.cfg;ccShow(st)})}
 document.querySelectorAll('#ccmodes button').forEach(b=>{b.onclick=()=>ccSet(b.dataset.c)});
+function klShow(st){
+  const k=(st&&st.keepalive)||S.keepalive||{mode:'auto'};
+  document.querySelectorAll('#klmodes button').forEach(b=>b.classList.toggle('on',b.dataset.k===k.mode));
+  document.getElementById('klbadge').textContent=k.available?(k.on?'保活中':'待机'):'不可用';
+  document.getElementById('kltip').textContent=({auto:'只在推流/下载时持有，停播自动释放（推荐）',
+    always:'一直持有，最稳但耗电高',off:'完全不保活，待机可能断流'}[k.mode]||'')
+    +(k.on&&k.held_s!=null?('　已保活 '+fm(k.held_s)):(k.idle_s>=0?('　上次拉流 '+fm(k.idle_s)+' 前'):''))
+    +(k.err?('　错误：'+k.err):'');
+}
+function klSet(m){api('/api/keepalive',{mode:m}).then(st=>{S.keepalive=st;klShow(st)})}
+document.querySelectorAll('#klmodes button').forEach(b=>{b.onclick=()=>klSet(b.dataset.k)});
+klShow();
 ccLoad();
 document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter')add('queue')});
 bindSleep();
