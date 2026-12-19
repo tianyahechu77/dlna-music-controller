@@ -96,7 +96,8 @@ cd ~/dlna-music && python dlna_music.py
 | 你的手机 | 做法 | 效果 |
 |---|---|---|
 | 有 root | 页面「保活」设成**按需**，服务直接写 `/sys/power/wake_lock` | 推流/下载时才持有，停播自动释放，最省电 |
-| 没有 root（多数机型） | 跑 `tools/termux-keepalive.sh start` 再启动服务 | 循环播放一段静音音频 + `termux-wake-lock`，让系统认为你在放歌，进程才不被冻 |
+| 没有 root（多数机型） | 跑 `tools/termux-keepalive.sh auto 180` 再启动服务 | 循环播放一段静音音频 + `termux-wake-lock`；**只在服务推流时保活**，停播闲 180 秒自动退出，不白耗电 |
+| 想随时能 ssh 进 Termux | `tools/termux-keepalive.sh start 30m` | 固定保活 30 分钟，到点自停；保活一关、屏幕一灭，Termux 会被系统冻住（ssh 连不上），只能亮屏解锁恢复 |
 | 厂商 ROM（MIUI/HyperOS/EMUI/ColorOS） | 上面两条之外，还要在「设置 → 应用 → Termux → 电池」里设为**无限制/允许后台**，并允许自启 | 否则再好的保活都会被系统杀 |
 
 **保活按需启停的判据**（脚本和服务都按这个来）：
