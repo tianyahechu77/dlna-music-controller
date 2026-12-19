@@ -56,6 +56,7 @@ ENG = {
     "device": "",
     "uname": "",
     "quality": "auto",       # auto | high | std
+    "push": "download",      # download(先存再投) | direct(直链直投)
     "dl": None,              # 下载进度 {got,tot}
     "cache": {"mode": "lru", "n": 12, "cap": 3000},   # keep|after|lru|cap
     "keepalive": {"mode": "auto", "idle": 120},         # auto|always|off
@@ -79,6 +80,7 @@ def load():
         ENG["quality"] = d.get("quality", "auto")
         ENG["cache"] = d.get("cache") or {"mode": "lru", "n": 12, "cap": 3000}
         ENG["keepalive"] = d.get("keepalive") or {"mode": "auto", "idle": 120}
+        ENG["push"] = d.get("push") or "download"
     except Exception:
         pass
     try:
@@ -94,7 +96,8 @@ def save():
              "qtrash": ENG["qtrash"], "ftrash": ENG["ftrash"],
              "mode": ENG["mode"], "index": ENG["index"], "quality": ENG["quality"],
              "cache": ENG.get("cache") or {},
-             "keepalive": ENG.get("keepalive") or {}}
+             "keepalive": ENG.get("keepalive") or {},
+             "push": ENG.get("push") or "download"}
         tmp = DATA + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
@@ -867,9 +870,38 @@ def media_url(item):
     return "http://%s:%d/f/%s" % (local_ip(), PORT, os.path.basename(cache_path(item)))
 
 
+def direct_url(item):
+    """试拉 2 字节：不带 Referer/Cookie 也能拿到 200/206 的源才适合直投（音箱不会带这些头）。"""
+    last = None
+    try:
+        cands = stream_candidates(item)
+    except Exception as e:
+        ENG["msg"] = "取直链失败：%s" % e
+        return ""
+    for u, kind, bw in cands:
+        if not u:
+            continue
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": "Linux/5.10 UPnP/1.0 DLNADOC/1.50"})
+            req.add_header("Range", "bytes=0-1")
+            r = urllib.request.urlopen(req, timeout=10)
+            code = r.getcode(); r.close()
+            if code in (200, 206):
+                return u
+        except Exception as e:
+            last = e
+    if last is not None:
+        ENG["msg"] = "这个源不让直投（要鉴权头），自动改走下载"
+    return ""
+
+
 def play_item(item, bust=False):
-    ensure_file(item)
-    url = media_url(item)
+    url = ""
+    if (ENG.get("push") or "download") == "direct":
+        url = direct_url(item)
+    if not url:
+        ensure_file(item)
+        url = media_url(item)
     if bust:
         url += "?t=%d" % int(time.time())
     didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
@@ -1263,7 +1295,8 @@ class Engine(threading.Thread):
         ENG["cur_dur"] = item.get("dur", 0)
         ENG["msg"] = ""
         save()
-        self.do_prefetch()
+        if (ENG.get("push") or "download") == "download":   # 直投不预下载
+            self.do_prefetch()
         try:
             gc_cache(prev=prevfn)
         except Exception:
@@ -1499,7 +1532,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
             "quality": ENG["quality"], "dl": ENG.get("dl"), "cache": cc_cfg(),
-            "keepalive": kl_state(),
+            "keepalive": kl_state(), "push": ENG.get("push") or "download",
         }
 
     def do_GET(self):
@@ -1764,6 +1797,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if m in ("list", "single", "shuffle", "once"):
                     ENG["mode"] = m; save()
                 self._json({"ok": True, "mode": ENG["mode"]}); return
+            if p == "/api/push":
+                pm = body.get("push")
+                if pm in ("download", "direct"):
+                    ENG["push"] = pm; save()
+                self._json({"ok": True, "push": ENG.get("push")}); return
             if p == "/api/quality":
                 q = body.get("quality")
                 if q in ("auto", "high", "std"):
@@ -2023,7 +2061,8 @@ li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
 #modes.mpop.open{display:flex}
 #modes.mpop button{font-size:12px;line-height:1.2;padding:7px 10px;border:1px solid transparent;background:transparent;border-radius:7px;text-align:left;white-space:nowrap;color:#4a4034}
 #modes.mpop button.on{background:#8c1f28;color:#fff6ea}
-#setbtn{position:absolute;right:11px;top:11px;font-size:11.5px;line-height:1;padding:6px 9px;border:1px solid #d8cfbd;border-radius:8px;background:#fffaf0;color:#5a4a3a}
+#setbtn{margin-left:auto;font-size:11.5px;line-height:1;padding:5px 9px;border:1px solid #d8cfbd;border-radius:8px;background:#fffaf0;color:#5a4a3a}
+.card h2.hdrow{display:flex;align-items:center;gap:8px}
 .sheet{position:fixed;inset:0;z-index:150;background:rgba(40,30,20,.36);display:flex;align-items:flex-end}
 .sheet.hide{display:none}
 .sheet .panel{width:100%;max-height:84vh;overflow-y:auto;background:#fdf8ef;border-radius:16px 16px 0 0;padding:12px 12px 24px;box-shadow:0 -8px 24px rgba(0,0,0,.2)}
@@ -2151,7 +2190,6 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 <header style="position:relative">
  <h1>DLNA 音乐中控</h1>
  <div class="sub" id="dev">正在找音响…</div>
- <button id="setbtn" onclick="sheetOpen()" title="缓存 / 保活 / 音质">设置</button>
 </header>
 <div class="wrap">
 
@@ -2194,7 +2232,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 <div class="pop" id="pop"></div>
 
 <div class="card">
-  <h2>添加音乐</h2>
+  <h2 class="hdrow">添加音乐<button id="setbtn" onclick="sheetOpen()" title="投送方式 / 缓存 / 保活 / 音质">设置</button></h2>
   <input type="text" id="inp" placeholder="粘贴 B站 / 抖音 链接或分享文本">
   <div class="row">
     <button class="btn" style="flex:1" onclick="add('queue')">加入待播放</button>
@@ -2249,7 +2287,13 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 <div class="sheet hide" id="sheet" onclick="if(event.target===this)sheetClose()">
   <div class="panel">
     <div class="ph"><b>设置</b><button onclick="sheetClose()">关闭</button></div>
-    <div class="tip">当前音质：<span class="badge" id="qbadge"></span></div>
+    <div class="tip" style="margin-bottom:4px">投送方式</div>
+    <div class="modes" id="pushmodes">
+      <button data-p="download">下载投</button>
+      <button data-p="direct">直投</button>
+    </div>
+    <div class="tip" id="pushtip"></div>
+    <div class="tip" style="margin-bottom:4px">当前音质：<span class="badge" id="qbadge"></span></div>
 <div class="card">
   <h2>缓存（本机文件） <span class="badge" id="ccbadge"></span></h2>
   <div class="modes" id="ccmodes">
@@ -2453,6 +2497,7 @@ function render(){
   document.getElementById('qbadge').textContent=S.logged?'高音质':'标准音质';
   document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('on',b.dataset.m===S.mode));
   modeLabel();
+  pushShow();
   klShow();
   renderList();
 }
@@ -2707,6 +2752,16 @@ document.addEventListener('click',e=>{
   const p=document.getElementById('modes');
   if(p&&p.classList.contains('open')&&!p.contains(e.target)&&e.target.id!=='mbtn')modePopClose();
 });
+function pushShow(){
+  const m=S.push||'download';
+  document.querySelectorAll('#pushmodes button').forEach(b=>b.classList.toggle('on',b.dataset.p===m));
+  const t=document.getElementById('pushtip');
+  if(t)t.textContent = m==='direct'
+    ? '直投：把平台直链直接交给音箱，几秒出声、不占磁盘；B站这类要鉴权头的源会自动退回下载。'
+    : '下载投：先存本机再放，断网也能放、可任意跳转，首响要等下载完。';
+}
+document.querySelectorAll('#pushmodes button').forEach(b=>{
+  b.onclick=()=>api('/api/push',{push:b.dataset.p}).then(load)});
 function sheetOpen(){const d=document.getElementById('sheet'); if(d)d.classList.remove('hide')}
 function sheetClose(){const d=document.getElementById('sheet'); if(d)d.classList.add('hide')}
 const CCTXT={keep:'全部保留：永不自动删，缓存会一直变大',
