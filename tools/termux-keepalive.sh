@@ -16,12 +16,13 @@ pos() { termux-media-player info 2>/dev/null | sed -n 's/.*Current Position: \([
 _loop_running() { [ -f "$LPID" ] && kill -0 "$(cat "$LPID")" 2>/dev/null; }
 _main_running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 
-# 判据：中控正在推流 = 有音频流要撑住（Termux 里读不到 dumpsys / /proc/net，故以中控状态为准）
+# 判据：中控正在推流或正在下载 = 有活要干，需要撑住（Termux 里读不到 dumpsys / /proc/net，故以中控状态为准）
 STATE_URL="${KEEPALIVE_STATE_URL:-http://127.0.0.1:18085/api/state}"
 need() {
   out=$(curl -s -m 4 "$STATE_URL" 2>/dev/null)
   case "$out" in
     *'"playing": true'*|*'"playing":true'*) return 0 ;;
+    *'"dl": {'*) return 0 ;;          # 正在下载（没在推流也要撑住，否则下载会被冻）
   esac
   return 1
 }
