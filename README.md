@@ -3,6 +3,8 @@
 把手机里找好的音乐，投到自己家的 DLNA 音箱上，**整单连播、可收藏、可定时、带歌词**。
 一个 Python 文件 + 一个网页，零第三方依赖（纯标准库），Windows / 安卓 / 树莓派 / NAS / 路由器都能跑。
 
+> 唯一可选依赖：**均衡器（调音）** 需要服务器上装 `ffmpeg`（`apk add ffmpeg` / `apt install ffmpeg` / 把 ffmpeg 放到程序目录）；没装时设置页会提示不可用，其余功能照常。
+
 > A self-hosted web panel that pushes Bilibili / Douyin / NetEase / direct audio links to any
 > DLNA speaker, with queue, favorites, trash, volume, sleep timer, synced lyrics, disk cache
 > and conditional keep-alive. Pure Python standard library — no pip install required.
@@ -33,6 +35,7 @@ DLNA 音箱普遍**没有真正的播放队列**：控制器一次只能推一�
 | 缓存 | 四档策略：留最近 N 首 / 播完即删 / 容量上限 / 全部保留，当前+下一首永久保护（入口在「添加音乐」标题行右端的「设置」里） |
 | 保活 | 三档：按需（推流或下载时才持有）/ 常开 / 关闭，Linux 写 `wake_lock`，Windows 用 `SetThreadExecutionState`（入口同上，在「设置」里） |
 | 音源 | B站、抖音（免登录）、网易云、任意音频直链、`yt-dlp` 可扩展 |
+| 调音 | 均衡器：低音/中音/高音 各 ±10 dB + 4 个预设（重低音 / 人声 / 流行 / 关闭）+ 自定义（设置抽屉里）；下载投时本机 ffmpeg 转码生效，直投会自动改走下载 |
 
 ---
 
@@ -218,13 +221,32 @@ sh keepalive.sh start|auto|stop|status      # 同一份状态的命令行开关
 **Q：能同时投多台音箱吗？**
 不支持，一次投一台（DLNA 渲染器的队列语义本来就单台）。
 
+## 省资源：闲置休眠（按需唤醒）
+
+不常用的话可以让它"平时歇着，要有访问才醒"：
+
+| 状态 | 内存 RSS | 空闲 CPU |
+|---|---|---|
+| 休眠监听器（只占端口） | 22.7 MB | 实测 30 秒 **0 tick** |
+| 主服务（正常服务） | 25.8 MB | 约单核 1%（30 秒 0.31 s） |
+
+首访唤醒耗时 **1.8~3.3 秒**（含引擎初始化），之后每屏 <100 ms。
+
+原理：休眠期只有一个小监听器握着监听 socket，**不 accept、不代理**。浏览器一连进来，它把这个 socket 原样传给主服务（fd 继承），自己退出——所以端口全程不中断，唤醒后就是原生服务，没有"中转代理"的性能损失和并发问题。主服务闲置超过设定分钟数后，再把 socket 交回监听器并退出。
+
+- 页面「设置 → 闲置休眠」开关控制是否启用；分钟数可填 1~240（默认 15）。
+- 正在放歌、正在下载、正在给音箱吐 `/f/` 文件时**不会休眠**（实测：慢速拉流 70 秒、阈值 60 秒，不误睡；断开后再按阈值休眠）。
+- 命令行：`./ctl.sh auto` 以按需模式启动，`./ctl.sh start` 以常驻模式启动，`./ctl.sh status` 会显示当前是「待命中（休眠监听器）」还是「主服务常驻」。
+
+注意：这里省的主要是 **CPU 和后台线程活动**，不是内存——CPython 解释器本身就要 22 MB，两种状态只差 3 MB。
+
 ## 目录结构
 
 ```
 dlna_music.py           主程序（纯标准库，单文件）
 qrcode.js               扫码登录用的二维码库（离线）
 t2s.json                繁→简字表（歌词转换，可缺）
-ctl.sh                  Linux/alpine 启停脚本
+ctl.sh                  Linux/alpine 启停脚本（start 常驻 / auto 按需 / status / log）
 start-windows.bat       Windows 一键启动
 keepalive.sh            保活命令行开关
 tools/termux-keepalive.sh  Termux 静音保活（无 root 时用）

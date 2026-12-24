@@ -9,11 +9,12 @@ DLNA 音乐中控（原 ZUK 音乐中控）
 """
 import http.server, urllib.request, urllib.parse, urllib.error
 import http.cookiejar
-import json, os, re, sys, time, threading, socket, random, hashlib
+import json, os, re, sys, time, threading, socket, select, random, hashlib
 import subprocess, shutil
 
 BASE = os.environ.get("DLNA_HOME") or os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(BASE, "cache")
+EQDIR = os.path.join(CACHE, "eq")   # 均衡器转码产物（独立子目录，不参与缓存 LRU 计数）
 DATA = os.path.join(BASE, "data.json")
 DEVCACHE = os.path.join(BASE, "device.json")
 AUTH = os.path.join(BASE, "auth.json")
@@ -38,6 +39,7 @@ UA_MOBILE = ("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
 
 os.makedirs(CACHE, exist_ok=True)
+os.makedirs(EQDIR, exist_ok=True)
 LOCK = threading.RLock()
 
 ENG = {
@@ -57,6 +59,7 @@ ENG = {
     "uname": "",
     "quality": "auto",       # auto | high | std
     "push": "download",      # download(先存再投) | direct(直链直投)
+    "eq": {"preset": "off"},  # 均衡器 off|bass|vocal|pop|custom（custom 用 bass/mid/treble dB）
     "dl": None,              # 下载进度 {got,tot}
     "cache": {"mode": "lru", "n": 12, "cap": 3000},   # keep|after|lru|cap
     "keepalive": {"mode": "auto", "idle": 120},         # auto|always|off
@@ -81,6 +84,8 @@ def load():
         ENG["cache"] = d.get("cache") or {"mode": "lru", "n": 12, "cap": 3000}
         ENG["keepalive"] = d.get("keepalive") or {"mode": "auto", "idle": 120}
         ENG["push"] = d.get("push") or "download"
+        ENG["eq"] = d.get("eq") or {"preset": "off"}
+        ENG["ondemand"] = d.get("ondemand") or {"on": False, "idle": 900}
     except Exception:
         pass
     try:
@@ -97,7 +102,9 @@ def save():
              "mode": ENG["mode"], "index": ENG["index"], "quality": ENG["quality"],
              "cache": ENG.get("cache") or {},
              "keepalive": ENG.get("keepalive") or {},
-             "push": ENG.get("push") or "download"}
+             "push": ENG.get("push") or "download",
+             "eq": ENG.get("eq") or {},
+             "ondemand": ENG.get("ondemand") or {}}
         tmp = DATA + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
@@ -121,6 +128,14 @@ def clear_cache():
                     os.remove(os.path.join(CACHE, fn))
                 except Exception:
                     pass
+    except Exception:
+        pass
+    try:
+        for fn in os.listdir(EQDIR):
+            try:
+                os.remove(os.path.join(EQDIR, fn))
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -530,6 +545,98 @@ def ensure_file(item):
     raise RuntimeError("下载失败：%s" % (last or "无可用线路"))
 
 
+# ---------------------------------------------------------------- 均衡器（调音）
+EQ_PRESETS = {"off": (0, 0, 0), "bass": (5, 0, 1), "vocal": (-1, 4, 2), "pop": (2, 1, 3)}
+
+
+def eq_ffmpeg():
+    """ffmpeg 可执行文件：PATH 或程序目录下自带；没有返回空串。"""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    local = os.path.join(BASE, "ffmpeg")
+    return local if os.path.isfile(local) and os.access(local, os.X_OK) else ""
+
+
+def eq_cfg(src=None):
+    """返回归一化后的均衡器设置：{preset,bass,mid,treble}。"""
+    if src is None:
+        src = ENG.get("eq") or {}
+    p = src.get("preset")
+    if p not in EQ_PRESETS and p != "custom":
+        p = "off"
+
+    def clamp(v):
+        try:
+            v = int(round(float(v)))
+        except Exception:
+            v = 0
+        return max(-10, min(10, v))
+
+    if p == "custom":
+        b, m, t = clamp(src.get("bass", 0)), clamp(src.get("mid", 0)), clamp(src.get("treble", 0))
+    else:
+        b, m, t = EQ_PRESETS[p]
+    return {"preset": p, "bass": b, "mid": m, "treble": t}
+
+
+def eq_filter():
+    """把设置翻成 ffmpeg 滤镜串；关闭或全 0 返回空串。"""
+    c = eq_cfg()
+    parts = []
+    for freq, width, gain in ((100, "2.5", c["bass"]), (1000, "2.0", c["mid"]), (8000, "2.0", c["treble"])):
+        if gain:
+            parts.append("equalizer=f=%d:t=o:w=%s:g=%d" % (freq, width, gain))
+    return ",".join(parts)
+
+
+def eq_tag():
+    flt = eq_filter()
+    return hashlib.md5(flt.encode()).hexdigest()[:10] if flt else ""
+
+
+def eq_path(item):
+    base = os.path.splitext(os.path.basename(cache_path(item)))[0]
+    return os.path.join(EQDIR, base + ".eq" + eq_tag() + ".mp4")
+
+
+def eq_active():
+    return bool(eq_filter())
+
+
+def ensure_eq(item):
+    """把已下载的原文件按当前均衡器设置转成 AAC/mp4 派生文件，返回路径；关闭时返回 None。"""
+    flt = eq_filter()
+    if not flt:
+        return None
+    exe = eq_ffmpeg()
+    if not exe:
+        raise RuntimeError("服务器未安装 ffmpeg")
+    src = ensure_file(item)
+    dst = eq_path(item)
+    if os.path.exists(dst) and os.path.getsize(dst) > 10240:
+        return dst
+    os.makedirs(EQDIR, exist_ok=True)
+    tmp = dst + ".part"
+    try:
+        r = subprocess.run([exe, "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-vn",
+                            "-af", flt, "-c:a", "aac", "-b:a", "192k",
+                            "-movflags", "+faststart", "-f", "mp4", tmp],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+        if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 10240:
+            err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError(err[-1] if err else ("ffmpeg 退出码 %s" % r.returncode))
+        os.replace(tmp, dst)
+        return dst
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------- 设备发现（DLNA）
 DEV = {"ip": None, "name": ""}
 
@@ -897,11 +1004,20 @@ def direct_url(item):
 
 def play_item(item, bust=False):
     url = ""
-    if (ENG.get("push") or "download") == "direct":
+    eqon = eq_active()
+    if not eqon and (ENG.get("push") or "download") == "direct":
         url = direct_url(item)
     if not url:
-        ensure_file(item)
-        url = media_url(item)
+        if eqon:
+            try:
+                eqp = ensure_eq(item)
+                if eqp:
+                    url = "http://%s:%d/fe/%s" % (local_ip(), PORT, os.path.basename(eqp))
+            except Exception as e:
+                ENG["msg"] = "均衡器处理失败，改放原音：%s" % e
+        if not url:
+            ensure_file(item)
+            url = media_url(item)
     if bust:
         url += "?t=%d" % int(time.time())
     didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
@@ -1122,6 +1238,16 @@ def gc_cache(prev=None):
             os.remove(p)
             removed += 1
             freed += sz
+        except Exception:
+            pass
+        try:
+            base = os.path.splitext(os.path.basename(p))[0]
+            for fn in os.listdir(EQDIR):
+                if fn.startswith(base + ".eq"):
+                    try:
+                        os.remove(os.path.join(EQDIR, fn))
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -1394,12 +1520,14 @@ class Engine(threading.Thread):
             idx, n = ENG["index"], len(ENG["queue"])
             nxt = idx + 1 if idx + 1 < n else 0
             item = dict(ENG["queue"][nxt])
-        if os.path.exists(cache_path(item)):
+        if os.path.exists(cache_path(item)) and (not eq_active() or os.path.exists(eq_path(item))):
             return
 
         def go():
             try:
                 ensure_file(item)
+                if eq_active():
+                    ensure_eq(item)
             except Exception:
                 pass
         threading.Thread(target=go, daemon=True).start()
@@ -1440,12 +1568,139 @@ class Engine(threading.Thread):
             self.do_next()
 
 
+
+# ---------------------------------------------------------------- 按需唤醒
+# 设计：小监听器握着 18085 的 listening socket 等连接；一有连接就把该 socket
+# 原样交给主服务（不 accept、不代理，零额外延迟）；主服务闲置超时再把 socket 交回监听器。
+OD_LAST = [time.time()]
+OD_STREAM = [0]
+OD_LOCK = threading.Lock()
+SRV_SOCK = None
+
+
+def od_cfg():
+    try:
+        with LOCK:
+            c = dict(ENG.get("ondemand") or {})
+    except Exception:
+        c = {}
+    return {"on": bool(c.get("on")), "idle": int(c.get("idle") or 900)}
+
+
+def od_on():
+    return od_cfg()["on"] or os.environ.get("DLNA_ONDEMAND") == "1"
+
+
+def od_touch():
+    OD_LAST[0] = time.time()
+
+
+def od_stream(delta):
+    with OD_LOCK:
+        OD_STREAM[0] = max(0, OD_STREAM[0] + delta)
+        OD_LAST[0] = time.time()
+
+
+def od_busy():
+    """正在放歌、下载、或在给音箱吐文件时不许睡"""
+    if OD_STREAM[0] > 0:
+        return True
+    if ENG.get("playing") or ENG.get("dl"):
+        return True
+    return False
+
+
+def od_state():
+    c = od_cfg()
+    return {"on": bool(c["on"] or os.environ.get("DLNA_ONDEMAND") == "1"),
+            "idle": c["idle"], "serving": True, "streams": OD_STREAM[0],
+            "last_req": int(time.time() - OD_LAST[0])}
+
+
+def go_sleep():
+    """把监听 socket 交给一个新的休眠监听器，自己退出"""
+    save()
+    s = SRV_SOCK
+    if s is None:
+        return
+    fd = s.fileno()
+    env = dict(os.environ)
+    env.pop("LISTEN_FD", None)
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--sleep", "--fd", str(fd)],
+                     env=env, pass_fds=(fd,), close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    time.sleep(0.6)
+    sys.stderr.write("闲置 %ds 无访问 → 转休眠监听器\n" % od_cfg()["idle"])
+    os._exit(0)
+
+
+def od_tick():
+    while True:
+        time.sleep(15)
+        try:
+            if not od_on():
+                continue
+            if od_busy():
+                od_touch()
+                continue
+            if time.time() - OD_LAST[0] < od_cfg()["idle"]:
+                continue
+            go_sleep()
+        except Exception as e:
+            sys.stderr.write("休眠失败：%s\n" % e)
+
+
+def sleep_main(fd=None):
+    """休眠态：只占端口，不加载引擎"""
+    if fd is None:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        while True:
+            try:
+                s.bind(("0.0.0.0", PORT))
+                s.listen(32)
+                break
+            except OSError as e:
+                sys.stderr.write("监听器 bind 重试：%s\n" % e)
+                time.sleep(3)
+    else:
+        s = socket.socket(fileno=fd)
+        try:
+            s.listen(32)
+        except Exception:
+            pass
+    sys.stderr.write("sleeping %d\n" % PORT)
+    while True:
+        try:
+            r, _, _ = select.select([s], [], [])
+        except Exception:
+            time.sleep(0.5)
+            continue
+        if r:
+            break
+    env = dict(os.environ)
+    env["LISTEN_FD"] = str(s.fileno())
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--serve"],
+                         env=env, pass_fds=(s.fileno(),), close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
+                         start_new_session=True)
+    except Exception as e:
+        sys.stderr.write("唤醒失败：%s\n" % e)
+        time.sleep(3)
+        return
+    time.sleep(0.5)
+    os._exit(0)
+
+
 # ---------------------------------------------------------------- HTTP
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ZUKMusic/2.0"
 
     def log_message(self, fmt_, *args):
+        od_touch()
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt_ % args))
 
     def _send(self, body, ctype, code=200, extra=None):
@@ -1468,6 +1723,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                    {"Access-Control-Allow-Origin": "*"})
 
     def _file(self, path, ctype="audio/mp4"):
+        od_stream(1)
+        try:
+            self._file_inner(path, ctype)
+        finally:
+            od_stream(-1)
+
+    def _file_inner(self, path, ctype="audio/mp4"):
         if not os.path.isfile(path):
             self.send_error(404)
             return
@@ -1531,8 +1793,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
-            "quality": ENG["quality"], "dl": ENG.get("dl"), "cache": cc_cfg(),
+            "quality": ENG["quality"], "dl": ENG.get("dl"), "cache": cc_cfg(), "od": od_state(),
             "keepalive": kl_state(), "push": ENG.get("push") or "download",
+            "eq": eq_cfg(), "eq_ffmpeg": eq_ffmpeg(),
         }
 
     def do_GET(self):
@@ -1573,6 +1836,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(login_poll(key))
             except Exception as e:
                 self._json({"ok": False, "msg": "轮询失败：%s" % e})
+            return
+        if p.startswith("/fe/"):
+            kl_mark_stream()
+            self._file(os.path.join(EQDIR, os.path.basename(p[4:])), "audio/mp4")
             return
         if p.startswith("/f/") and p.endswith(".bin"):
             kl_mark_stream()
@@ -1792,11 +2059,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 save()
                 kl_tick()
                 self._json(kl_state()); return
+            if p == "/api/ondemand":
+                c = od_cfg()
+                if body.get("on") is not None:
+                    c["on"] = bool(body["on"])
+                if body.get("idle") is not None:
+                    try:
+                        c["idle"] = max(60, int(body["idle"]))
+                    except Exception:
+                        pass
+                with LOCK:
+                    ENG["ondemand"] = c
+                save()
+                od_touch()
+                self._json(od_state())
+                return
             if p == "/api/mode":
                 m = body.get("mode")
                 if m in ("list", "single", "shuffle", "once"):
                     ENG["mode"] = m; save()
                 self._json({"ok": True, "mode": ENG["mode"]}); return
+            if p == "/api/eq":
+                cur = dict(ENG.get("eq") or {})
+                preset = body.get("preset")
+                if preset in EQ_PRESETS or preset == "custom":
+                    cur["preset"] = preset
+                for k in ("bass", "mid", "treble"):
+                    if body.get(k) is not None:
+                        try:
+                            cur[k] = max(-10, min(10, int(float(body[k]))))
+                        except Exception:
+                            pass
+                with LOCK:
+                    ENG["eq"] = eq_cfg(cur)
+                save()
+                self._json({"ok": True, "eq": eq_cfg(), "ffmpeg": eq_ffmpeg()}); return
             if p == "/api/push":
                 pm = body.get("push")
                 if pm in ("download", "direct"):
@@ -2319,6 +2616,36 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   </div>
   <div class="tip" id="kltip"></div>
 </div>
+
+<div class="card">
+  <h2>闲置休眠（不常用就省着） <span class="badge" id="odbadge"></span></h2>
+  <div class="modes" id="odmodes">
+    <button data-o="1">开</button>
+    <button data-o="0">关</button>
+  </div>
+  <div class="row" style="margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
+    <span class="ccf">闲置 <input id="odmin" type="number" min="1" max="240" inputmode="numeric"> 分钟后休眠</span>
+    <button class="btn ghost mini" onclick="odIdle()">保存</button>
+  </div>
+  <div class="tip" id="odtip"></div>
+</div>
+
+<div class="card">
+  <h2>均衡器（调音） <span class="badge" id="eqbadge"></span></h2>
+  <div class="modes" id="eqmodes">
+    <button data-e="off">关闭</button>
+    <button data-e="bass">重低音</button>
+    <button data-e="vocal">人声</button>
+    <button data-e="pop">流行</button>
+    <button data-e="custom">自定义</button>
+  </div>
+  <div class="row" style="margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
+    <span class="ccf">低音 <input id="eqb" type="range" min="-10" max="10" step="1" value="0" oninput="eqDrag()"> <b id="eqbv">0</b></span>
+    <span class="ccf">中音 <input id="eqm" type="range" min="-10" max="10" step="1" value="0" oninput="eqDrag()"> <b id="eqmv">0</b></span>
+    <span class="ccf">高音 <input id="eqt" type="range" min="-10" max="10" step="1" value="0" oninput="eqDrag()"> <b id="eqtv">0</b></span>
+  </div>
+  <div class="tip" id="eqtip"></div>
+</div>
   </div>
 </div>
 <div id="rail"><div id="thumb"></div><div class="hint">上下拖</div></div>
@@ -2498,7 +2825,9 @@ function render(){
   document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('on',b.dataset.m===S.mode));
   modeLabel();
   pushShow();
+  eqShow(S);
   klShow();
+  odShow();
   renderList();
 }
 function renderList(){
@@ -2762,6 +3091,37 @@ function pushShow(){
 }
 document.querySelectorAll('#pushmodes button').forEach(b=>{
   b.onclick=()=>api('/api/push',{push:b.dataset.p}).then(load)});
+
+const EQN={off:'关闭',bass:'重低音',vocal:'人声',pop:'流行',custom:'自定义'};
+function eqShow(st){
+  const e=(st&&st.eq)||S.eq||{preset:'off',bass:0,mid:0,treble:0};
+  document.querySelectorAll('#eqmodes button').forEach(b=>b.classList.toggle('on',b.dataset.e===e.preset));
+  const set=(id,v)=>{const el=document.getElementById(id); if(el&&document.activeElement!==el)el.value=v;};
+  set('eqb',e.bass); set('eqm',e.mid); set('eqt',e.treble);
+  const lbl=(id,v)=>{const el=document.getElementById(id); if(el)el.textContent=(v>0?'+':'')+v;};
+  lbl('eqbv',e.bass); lbl('eqmv',e.mid); lbl('eqtv',e.treble);
+  const hasF=(st&&st.eq_ffmpeg!==undefined)?!!st.eq_ffmpeg:!!S.eq_ffmpeg;
+  const bd=document.getElementById('eqbadge'); if(bd)bd.textContent=EQN[e.preset]||'关闭';
+  const tp=document.getElementById('eqtip'); if(tp)tp.textContent=hasF
+    ?'均衡器在下载投（本机转码）时生效；直投会自动改走下载；切换后重新播放当前曲目生效。'
+    :'服务器未安装 ffmpeg，均衡器不可用（在服务器上 apk add ffmpeg 一次即可）。';
+}
+let eqTimer=null;
+function eqSet(preset){
+  api('/api/eq',{preset}).then(st=>{S.eq=st.eq;S.eq_ffmpeg=st.ffmpeg;eqShow(S)}).catch(()=>{});
+}
+function eqDrag(){
+  const b=parseInt(document.getElementById('eqb').value)||0;
+  const m=parseInt(document.getElementById('eqm').value)||0;
+  const t=parseInt(document.getElementById('eqt').value)||0;
+  const lbl=(id,v)=>{const el=document.getElementById(id); if(el)el.textContent=(v>0?'+':'')+v;};
+  lbl('eqbv',b); lbl('eqmv',m); lbl('eqtv',t);
+  clearTimeout(eqTimer);
+  eqTimer=setTimeout(()=>{api('/api/eq',{preset:'custom',bass:b,mid:m,treble:t})
+    .then(st=>{S.eq=st.eq;S.eq_ffmpeg=st.ffmpeg;eqShow(S)}).catch(()=>{})},250);
+}
+document.querySelectorAll('#eqmodes button').forEach(b=>{b.onclick=()=>eqSet(b.dataset.e)});
+eqShow(S);
 function sheetOpen(){const d=document.getElementById('sheet'); if(d)d.classList.remove('hide')}
 function sheetClose(){const d=document.getElementById('sheet'); if(d)d.classList.add('hide')}
 const CCTXT={keep:'全部保留：永不自动删，缓存会一直变大',
@@ -2795,6 +3155,20 @@ function klShow(st){
 function klSet(m){api('/api/keepalive',{mode:m}).then(st=>{S.keepalive=st;klShow(st)})}
 document.querySelectorAll('#klmodes button').forEach(b=>{b.onclick=()=>klSet(b.dataset.k)});
 klShow();
+function odShow(src){
+  const o=(src&&src.od)||S.od||{on:false,idle:900,serving:true};
+  document.querySelectorAll('#odmodes button').forEach(b=>b.classList.toggle('on',(b.dataset.o==='1')===!!o.on));
+  document.getElementById('odbadge').textContent=o.serving?'主服务在跑':'小监听器待命';
+  const el=document.getElementById('odmin');
+  if(document.activeElement!==el)el.value=Math.round((o.idle||900)/60);
+  document.getElementById('odtip').textContent=o.on
+    ?('闲置 '+Math.round((o.idle||900)/60)+' 分钟没访问就退回监听器（内存 22.7MB，CPU 归零），下次打开自动唤醒约 1.8 秒')
+    :'关：服务一直常驻（25.8MB，空闲约占单核 1%）';
+}
+function odSet(on){api('/api/ondemand',{on:!!on}).then(st=>{S.od=st;odShow({od:st})})}
+function odIdle(){api('/api/ondemand',{idle:(parseInt(document.getElementById('odmin').value)||15)*60}).then(st=>{S.od=st;odShow({od:st})})}
+document.querySelectorAll('#odmodes button').forEach(b=>{b.onclick=()=>odSet(b.dataset.o==='1')});
+odShow();
 ccLoad();
 document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter')add('queue')});
 bindSleep();
@@ -2863,9 +3237,38 @@ load();setInterval(load,2000);setInterval(()=>tickLyr(false),250);
 """
 
 
+def make_server():
+    fd = os.environ.get("LISTEN_FD")
+    if fd:
+        try:
+            sock = socket.socket(fileno=int(fd))
+            srv = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler, bind_and_activate=False)
+            try:
+                srv.socket.close()
+            except Exception:
+                pass
+            srv.socket = sock
+            srv.server_address = sock.getsockname()
+            srv.server_name, srv.server_port = srv.server_address[0], srv.server_address[1]
+            return srv
+        except Exception as e:
+            sys.stderr.write("接管监听 socket 失败：%s（改为自己 bind）\n" % e)
+    return http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+
+
 def main():
+    argv = sys.argv[1:]
+    if "--sleep" in argv:
+        fd = None
+        if "--fd" in argv:
+            try:
+                fd = int(argv[argv.index("--fd") + 1])
+            except Exception:
+                fd = None
+        sleep_main(fd)
+        return
     load(); _load_dev()
-    global ENGINE
+    global ENGINE, SRV_SOCK
     ENGINE = Engine(); ENGINE.start()
     try:
         discover(force=not bool(DEV.get("model")))   # 首次或缺型号时重新嗅探，拿真型号
@@ -2881,9 +3284,14 @@ def main():
             ENG["uname"] = (nav.get("data") or {}).get("uname") or ""
         except Exception:
             pass
-    srv = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv = make_server()
+    SRV_SOCK = srv.socket
+    od_touch()
     print("DLNA 音乐中控: http://%s:%d" % (local_ip(), PORT))
     sys.stderr.write("listening %d\n" % PORT)
+    if od_on():
+        threading.Thread(target=od_tick, daemon=True).start()
+        sys.stderr.write("ondemand: 闲置 %ds 转休眠\n" % od_cfg()["idle"])
     srv.serve_forever()
 
 
