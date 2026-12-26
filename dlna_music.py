@@ -1664,6 +1664,67 @@ def login_poll(key):
 
 
 # ---------------------------------------------------------------- 引擎
+# ---------------------------------------------------------------- 预下载（提前拉到缓存，点播放不等）
+def prefetch_queue(n=1, from_current=False):
+    """把接下来的 n 首提前下载进缓存；已缓存好的自动跳过。
+    默认从下一首算起（没在播放就从队列第一首），from_current=True 时含当前曲。"""
+    with LOCK:
+        q = ENG.get("queue") or []
+        if not q:
+            return {"ok": False, "error": "待播放列表是空的"}
+        if (ENG.get("pf") or {}).get("running"):
+            return {"ok": True, "running": True, "pf": ENG.get("pf")}
+        try:
+            n = max(1, min(5, int(n or 1)))
+        except Exception:
+            n = 1
+        idx = ENG.get("index", -1)
+        if from_current and 0 <= idx < len(q):
+            start = idx
+        elif 0 <= idx < len(q):
+            start = (idx + 1) % len(q)
+        else:
+            start = 0
+        items = [dict(q[(start + i) % len(q)]) for i in range(min(n, len(q)))]
+    todo = []
+    for it in items:
+        try:
+            cp = cache_path(it)
+            if (os.path.exists(cp) and os.path.getsize(cp) > 10240
+                    and (not eq_active() or os.path.exists(eq_path(it)))):
+                continue
+        except Exception:
+            pass
+        todo.append(it)
+    ENG["pf"] = {"running": bool(todo), "done": 0, "total": len(todo),
+                 "title": (todo[0].get("title") if todo else ""), "err": ""}
+    if not todo:
+        ENG["msg"] = "接下来 %d 首都已经在缓存里了" % len(items)
+        save()
+        return {"ok": True, "done": 0, "total": 0, "cached": len(items)}
+
+    def _go():
+        done, err = 0, ""
+        for it in todo:
+            ENG["pf"]["title"] = it.get("title", "")
+            try:
+                ensure_file(it)
+                if eq_active():
+                    ensure_eq(it)
+                done += 1
+            except Exception as e:
+                err = ("%s：%s" % (it.get("title", ""), e))[:120]
+            ENG["pf"]["done"] = done
+            ENG["pf"]["err"] = err
+        ENG["pf"]["running"] = False
+        ENG["pf"]["title"] = ""
+        ENG["msg"] = ("预下载完成：%d / %d 首" % (done, len(todo))) if not err else ("预下载出错：%s" % err)
+        save()
+    threading.Thread(target=_go, daemon=True).start()
+    return {"ok": True, "started": True, "total": len(todo), "cached": len(items) - len(todo),
+            "titles": [x.get("title") for x in todo]}
+
+
 class Engine(threading.Thread):
     daemon = True
 
@@ -1822,23 +1883,11 @@ class Engine(threading.Thread):
         ENG["msg"] = "已停止"
 
     def do_prefetch(self):
-        with LOCK:
-            if len(ENG["queue"]) < 2:
-                return
-            idx, n = ENG["index"], len(ENG["queue"])
-            nxt = idx + 1 if idx + 1 < n else 0
-            item = dict(ENG["queue"][nxt])
-        if os.path.exists(cache_path(item)) and (not eq_active() or os.path.exists(eq_path(item))):
-            return
-
-        def go():
-            try:
-                ensure_file(item)
-                if eq_active():
-                    ensure_eq(item)
-            except Exception:
-                pass
-        threading.Thread(target=go, daemon=True).start()
+        """播放时顺手把下一首备好（真正的下载在后台线程，不阻塞切歌）"""
+        try:
+            prefetch_queue(1, from_current=False)
+        except Exception:
+            pass
 
     def monitor(self):
         with LOCK:
@@ -1882,6 +1931,7 @@ class Engine(threading.Thread):
 # 原样交给主服务（不 accept、不代理，零额外延迟）；主服务闲置超时再把 socket 交回监听器。
 OD_LAST = [time.time()]
 OD_STREAM = [0]
+OD_STREAM_TS = [0.0]       # 最近一次流有真实进展的时间（防长连接挂着让服务永不休眠）
 OD_LOCK = threading.Lock()
 SRV_SOCK = None
 
@@ -1906,14 +1956,16 @@ def od_touch():
 def od_stream(delta):
     with OD_LOCK:
         OD_STREAM[0] = max(0, OD_STREAM[0] + delta)
+        OD_STREAM_TS[0] = time.time()
         OD_LAST[0] = time.time()
 
 
 def od_busy():
-    """正在放歌、下载、或在给音箱吐文件时不许睡"""
-    if OD_STREAM[0] > 0:
+    """正在放歌、下载、或在给音箱吐文件时不许睡。
+    流判据带心跳：连接挂着但连续 60 秒没在真传数据（<2KB/s），就不算忙（防僵尸长连接挡住休眠）。"""
+    if OD_STREAM[0] > 0 and time.time() - OD_STREAM_TS[0] < 60:
         return True
-    if ENG.get("playing") or ENG.get("dl"):
+    if ENG.get("playing") or ENG.get("dl") or (ENG.get("pf") or {}).get("running"):
         return True
     return False
 
@@ -2075,6 +2127,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     break
                 try:
                     self.wfile.write(chunk)
+                    od_stream(0)                     # 心跳：告诉休眠判据「还在真传数据」
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 left -= len(chunk)
@@ -2104,6 +2157,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
             "quality": ENG["quality"], "dl": ENG.get("dl"), "cache": cc_cfg(), "od": od_state(),
+            "pf": ENG.get("pf") or {},
             "keepalive": kl_state(), "push": ENG.get("push") or "download",
             "eq": eq_cfg(), "eq_ffmpeg": eq_ffmpeg(),
         }
@@ -2253,7 +2307,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": True, "uname": ok_uname})
                 return
             if p == "/api/add":
-                self._json(add_from_text(body.get("text", ""), body.get("target", "queue")))
+                r = add_from_text(body.get("text", ""), body.get("target", "queue"))
+                try:
+                    if r.get("ok") and (ENG.get("push") or "download") == "download":
+                        # 加完歌顺手把下一首要放的备到本机，点播放就不用等
+                        r["pf"] = prefetch_queue(1)
+                except Exception:
+                    pass
+                self._json(r)
+                return
+            if p == "/api/prefetch":
+                try:
+                    n = int(body.get("n") or 1)
+                except Exception:
+                    n = 1
+                self._json(prefetch_queue(n, from_current=bool(body.get("cur"))))
                 return
             if p in ("/api/queue/remove", "/api/favs/remove"):
                 ln = "queue" if p.startswith("/api/queue") else "favs"
@@ -3051,6 +3119,15 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 </div>
 
 <div class="card">
+  <h2>预下载（点播放就不用等） <span class="badge" id="pfbadge"></span></h2>
+  <div class="row" style="gap:8px;flex-wrap:wrap">
+    <button class="btn ghost mini" style="flex:1" onclick="pfGo(1)">预下载下一首</button>
+    <button class="btn ghost mini" onclick="pfGo(3)">再来 3 首</button>
+  </div>
+  <div class="tip" id="pftip">提前把接下来的歌下到本机，点播放立刻出声（已经缓存好的自动跳过）。添加歌曲后会自动备好下一首。</div>
+</div>
+
+<div class="card">
   <h2>歌手名 <span class="badge" id="arbadge"></span></h2>
   <div class="row"><button class="btn ghost mini" style="flex:1" onclick="artBackfill()">补齐歌手名</button></div>
   <div class="tip" id="artip">添加歌曲时会自动带上歌手：标题里「歌名 - 歌手」的直接取，没有的按歌名去网易云查。旧歌点一次补齐，几百首约一两分钟，跑的时候可以正常听歌。</div>
@@ -3283,6 +3360,7 @@ function render(){
   pushShow();
   eqShow(S);
   artShow();
+  pfShow();
   klShow();
   odShow();
   renderList();
@@ -3599,6 +3677,24 @@ function artBackfill(){
   if(t)t.textContent='正在启动（会重新判定所有歌，几分钟，跑的时候能正常听歌）…';
   api('/api/artist/backfill',{force:true}).then(r=>{
     if(t)t.textContent=r&&r.running?'已经在补了，等它跑完':(r.force?'开始重算全部歌手名，可以继续听歌':'开始补齐，可以继续听歌');
+    load();
+  }).catch(()=>{if(t)t.textContent='启动失败：网络错误'});
+}
+function pfShow(){
+  const p=S.pf||{}, bd=document.getElementById('pfbadge'), t=document.getElementById('pftip');
+  if(bd)bd.textContent=p.running?((p.done||0)+'/'+(p.total||0)):'';
+  if(!t)return;
+  if(p.running)t.textContent='正在下载：'+(p.title||'')+'（'+(p.done||0)+' / '+(p.total||0)+'）'
+    +(p.err?('　出错：'+p.err):'');
+  else if(p.err)t.textContent='上次预下载出错：'+p.err;
+}
+function pfGo(n){
+  const t=document.getElementById('pftip');
+  if(t)t.textContent='正在启动…';
+  api('/api/prefetch',{n:n}).then(r=>{
+    if(t)t.textContent=r&&r.running?'已经在预下载了':(r&&r.ok===false?r.error:(r&&r.total
+      ?('开始预下载 '+r.total+' 首：'+((r.titles||[]).join('、')))
+      :(r&&r.cached?('这 '+r.cached+' 首已经缓存好了，点播放直接出声'):'没有要下载的')));
     load();
   }).catch(()=>{if(t)t.textContent='启动失败：网络错误'});
 }
