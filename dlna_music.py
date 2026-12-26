@@ -1989,6 +1989,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         ENGINE.push("play_index", index=pos)
                     self._json({"ok": True, "n": n, "playing": pos}); return
                 self._json({"ok": False, "error": "未知批量动作"}); return
+            if p == "/api/sort":
+                ln = "favs" if (body.get("list") == "favs") else "queue"
+                ids = body_ids(body)
+                with LOCK:
+                    arr = ENG[ln]
+                    if ids:
+                        cur = None
+                        if ln == "queue" and 0 <= ENG["index"] < len(arr):
+                            cur = arr[ENG["index"]].get("id")
+                        pos = {i: n for n, i in enumerate(ids)}
+                        tail = len(ids)
+                        arr[:] = sorted(arr, key=lambda x: pos.get(x.get("id"), tail))
+                        if cur is not None:      # 正在播放的那首跟着走，别串台
+                            for n, x in enumerate(arr):
+                                if x.get("id") == cur:
+                                    ENG["index"] = n
+                                    break
+                _keep_index(); save()
+                self._json({"ok": True, "n": len(ENG[ln]), "index": ENG["index"]}); return
             if p == "/api/queue/star":
                 i = int(body.get("id") or 0)
                 with LOCK:
@@ -2366,8 +2385,13 @@ li .op button.gold{color:var(--gold);background:#fdf3e0;border-color:#e8d3a8}
 .sheet .ph{display:flex;align-items:center;justify-content:space-between;margin:2px 2px 10px}
 .sheet .ph b{font-size:14px;color:#4a4034}
 .sheet .ph button{font-size:12px;padding:5px 11px;border:1px solid #d8cfbd;border-radius:8px;background:#fffaf0}
-.lbar .srch{flex:0 0 66px;width:66px;margin-left:auto;text-align:center;font-size:12.5px;padding:6px 10px;border:1px solid #d8cfbd;
+.lbar .srchgrp{margin-left:auto;display:flex;align-items:center;gap:5px;position:relative}
+.lbar .srch{flex:0 0 58px;width:58px;text-align:center;font-size:12.5px;padding:6px 8px;border:1px solid #d8cfbd;
  background:#fffdf8;border-radius:9px;color:#4a4034;outline:none;-webkit-appearance:none}
+#sorts.mpop{position:absolute;top:calc(100% + 4px);right:0;left:auto;z-index:70;display:none;flex-direction:column;gap:3px;background:#fffaf0;border:1px solid #d8cfbd;border-radius:10px;padding:5px;box-shadow:0 6px 18px rgba(60,40,20,.16);min-width:118px}
+#sorts.mpop.open{display:flex}
+#sorts.mpop button{font-size:12px;line-height:1.2;padding:7px 10px;border:1px solid transparent;background:transparent;border-radius:7px;text-align:left;white-space:nowrap;color:#4a4034}
+#sorts.mpop button:active{background:#f0e5cf}
 /* 悬浮批量操作条 */
 .floatbar{position:sticky;top:6px;z-index:30;display:flex;gap:12px;justify-content:center;
  padding:9px;margin:0 0 8px;background:rgba(255,253,248,.97);border:1px solid #ece3d2;
@@ -2570,7 +2594,17 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
       <button data-m="shuffle">随机</button>
       <button data-m="once">顺序一次</button>
     </div>
-    <input id="srch" class="srch" placeholder="搜歌名" oninput="SRCH=this.value.trim();renderList()">
+    <div class="srchgrp">
+      <input id="srch" class="srch" placeholder="搜歌名" oninput="SRCH=this.value.trim();renderList()">
+      <button class="mbtn" id="sortbtn" onclick="sortPop(event)">排序 ▾</button>
+      <div class="mpop" id="sorts">
+        <button data-s="title">歌名 A→Z</button>
+        <button data-s="artist">歌手 A→Z</button>
+        <button data-s="dur">时长 短→长</button>
+        <button data-s="dur_desc">时长 长→短</button>
+        <button data-s="reverse">倒序（首尾对调）</button>
+      </div>
+    </div>
   </div>
   <div class="floatbar hide" id="floatbar">
     <button id="fbA" class="del">删除</button>
@@ -2848,6 +2882,8 @@ function renderList(){
     =inTrash?('← 返回'+(k==='qtrash'?'待播放':'收藏')+'列表')
     :('回收站 ('+(k==='queue'?(S.qtrash||[]).length:(S.ftrash||[]).length)+')');
   const fb=document.getElementById('floatbar'), A=document.getElementById('fbA'), B=document.getElementById('fbB');
+  const _sb=document.getElementById('sortbtn');
+  if(_sb)_sb.classList.toggle('hide',inTrash);
   if(sel.size){
     fb.classList.remove('hide');
     if(k==='queue'){A.className='del';A.textContent='删除';B.className='fav';B.textContent='收藏';
@@ -3077,6 +3113,40 @@ function modePop(e){
   p.classList.toggle('open'); modeLabel();
 }
 function modePopClose(){const p=document.getElementById('modes'); if(p)p.classList.remove('open')}
+/* ---- 列表排序（搜索框右边的按钮）：按当前列表重排并落库 ---- */
+function sortPop(e){
+  if(e)e.stopPropagation();
+  modePopClose();
+  const p=document.getElementById('sorts'); if(p)p.classList.toggle('open');
+}
+function sortClose(){const p=document.getElementById('sorts'); if(p)p.classList.remove('open')}
+document.addEventListener('click',e=>{
+  const p=document.getElementById('sorts');
+  if(p&&p.classList.contains('open')&&!p.contains(e.target)&&e.target.id!=='sortbtn')sortClose();
+});
+function _nameKey(t){const s=String(t==null?'':t).replace(/^[\s\d.、_()（）\-]+/,'').trim();return s||String(t==null?'':t)}
+function _artistOf(t){const s=String(t==null?'':t);const i=s.lastIndexOf(' - ');return i<0?'':s.slice(i+3)}
+function _zh(a,b){try{return a.localeCompare(b,'zh-Hans-CN',{numeric:true,sensitivity:'base'})}catch(e){return a<b?-1:(a>b?1:0)}}
+function sortApply(by){
+  sortClose();
+  const k=(TAB==='qtrash'||TAB==='ftrash')?(TAB==='qtrash'?'queue':'favs'):TAB;
+  const arr=arrOf(k).slice();
+  if(arr.length<2)return;
+  if(by==='title')arr.sort((a,b)=>_zh(_nameKey(a.title),_nameKey(b.title)));
+  else if(by==='artist')arr.sort((a,b)=>{const x=_artistOf(a.title),y=_artistOf(b.title);
+    if(!x&&y)return 1; if(x&&!y)return -1; return _zh(x||'',y||'')||_zh(_nameKey(a.title),_nameKey(b.title))});
+  else if(by==='dur')arr.sort((a,b)=>(a.dur||0)-(b.dur||0));
+  else if(by==='dur_desc')arr.sort((a,b)=>(b.dur||0)-(a.dur||0));
+  else if(by==='reverse')arr.reverse();
+  else return;
+  api('/api/sort',{list:k,ids:arr.map(x=>x.id)}).then(r=>{
+    const btn=document.getElementById('sortbtn');
+    if(btn){btn.textContent=(r&&r.ok)?('已重排 '+arr.length):'失败';setTimeout(()=>{btn.textContent='排序 ▾'},1600)}
+    load();
+  }).catch(()=>{const btn=document.getElementById('sortbtn');
+    if(btn){btn.textContent='失败';setTimeout(()=>{btn.textContent='排序 ▾'},1600)}});
+}
+document.querySelectorAll('#sorts button').forEach(b=>{b.onclick=()=>sortApply(b.dataset.s)});
 document.addEventListener('click',e=>{
   const p=document.getElementById('modes');
   if(p&&p.classList.contains('open')&&!p.contains(e.target)&&e.target.id!=='mbtn')modePopClose();
