@@ -657,7 +657,26 @@ def _save_dev():
         pass
 
 
+def _fill_devctl():
+    """老配置里只有 ip/name、没有控制地址：扫一次补上（扫不到就继续用 9999 老路径兜底）"""
+    if not DEV.get("ip") or DEV.get("avt"):
+        return
+    try:
+        for c in ssdp_find(3.0):
+            if c["ip"] == DEV["ip"]:
+                DEV.update({"loc": c.get("loc") or "", "avt": c.get("avt") or "",
+                            "rcv": c.get("rcv") or "", "udn": c.get("udn") or "",
+                            "model": c.get("model") or DEV.get("model") or ""})
+                _save_dev()
+                break
+    except Exception:
+        pass
+
+
 def ssdp_find(timeout=3.0):
+    """嗅探局域网里的 DLNA 渲染器，返回带控制地址的字典列表。
+    控制地址取自设备描述 XML 的 serviceList（AVTransport / RenderingControl），
+    这样 9999 端口的小爱和各路电视盒/电视（通常是 80 端口）都能控。"""
     msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
            'MAN: "ssdp:discover"\r\nMX: 2\r\n'
            "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n").encode()
@@ -675,22 +694,39 @@ def ssdp_find(timeout=3.0):
             data, addr = s.recvfrom(4096)
         except Exception:
             break
-        if addr[0] in seen:
-            continue
         loc = None
-        for line in data.decode("utf-8", "replace").split("\r\n"):
+        txt = data.decode("utf-8", "replace")
+        for line in txt.split("\r\n"):
             if line.lower().startswith("location:"):
                 loc = line.split(":", 1)[1].strip()
         if not loc:
             continue
-        seen.add(addr[0])
+        if loc in seen:
+            continue
+        seen.add(loc)
+        d = {"ip": addr[0], "name": "?", "model": "", "loc": loc, "avt": "", "rcv": "", "udn": ""}
         try:
             desc = urllib.request.urlopen(loc, timeout=3).read().decode("utf-8", "replace")
             fn = re.search(r"<friendlyName>(.*?)</friendlyName>", desc)
             mn = re.search(r"<modelName>(.*?)</modelName>", desc)
-            out.append((addr[0], fn.group(1) if fn else "?", mn.group(1) if mn else ""))
+            ud = re.search(r"<UDN>(.*?)</UDN>", desc)
+            d["name"] = fn.group(1) if fn else "?"
+            d["model"] = mn.group(1) if mn else ""
+            d["udn"] = ud.group(1) if ud else ""
+            for m in re.finditer(r"<service>(.*?)</service>", desc, re.S):
+                blk = m.group(1)
+                st = re.search(r"<serviceType>(.*?)</serviceType>", blk)
+                cu = re.search(r"<controlURL>(.*?)</controlURL>", blk)
+                if not (st and cu):
+                    continue
+                ty, url = st.group(1), urllib.parse.urljoin(loc, cu.group(1).strip())
+                if "AVTransport" in ty:
+                    d["avt"] = url
+                elif "RenderingControl" in ty:
+                    d["rcv"] = url
         except Exception:
-            out.append((addr[0], "?", ""))
+            pass
+        out.append(d)
     s.close()
     return out
 
@@ -885,6 +921,20 @@ def lyric_get(bvid, cid, title, netid="", src="auto", refresh=False):
     return res
 
 
+def _use_device(d):
+    """把探测到（或手工指定）的设备设为当前投放目标，连控制地址一起落盘"""
+    DEV["ip"] = d.get("ip") or DEV.get("ip")
+    DEV["name"] = d.get("name") or d.get("ip") or ""
+    DEV["model"] = d.get("model") or ""
+    DEV["loc"] = d.get("loc") or ""
+    DEV["avt"] = d.get("avt") or ""
+    DEV["rcv"] = d.get("rcv") or ""
+    DEV["udn"] = d.get("udn") or ""
+    _save_dev()
+    ENG["device"] = "%s (%s)" % (DEV["name"], DEV["ip"])
+    return DEV
+
+
 def discover(force=False):
     """找可投放的 DLNA 渲染器：手动配置优先，否则 SSDP 嗅探"""
     if DEV["ip"] and not force:
@@ -899,36 +949,61 @@ def discover(force=False):
     want = (CFG.get("device_name") or "").lower()
     if want:
         for c in cands:
-            if want in (c[1] or "").lower():
+            if want in (c["name"] or "").lower():
+                pick = c
+                break
+    if not pick:                            # 上次用过的那台还在，就继续用它
+        for c in cands:
+            if DEV.get("udn") and c.get("udn") == DEV["udn"]:
                 pick = c
                 break
     if not pick:
         for c in cands:                     # 认识的名字优先，其余直接取第一个
-            nm = (c[1] or "").lower()
-            if "小爱" in c[1] or "xiaoai" in nm or "speaker" in nm or "sound" in nm:
+            nm = (c["name"] or "").lower()
+            if "小爱" in c["name"] or "xiaoai" in nm or "speaker" in nm or "sound" in nm:
                 pick = c
                 break
     if not pick and cands:
         pick = cands[0]
     if pick:
-        DEV["ip"], DEV["name"] = pick[0], pick[1]
-        try:
-            DEV["model"] = pick[2]
-        except Exception:
-            pass
-        _save_dev()
-        ENG["device"] = "%s (%s)" % (pick[1], pick[0])
+        _use_device(pick)
         return DEV["ip"]
     raise RuntimeError("没找到可投放的 DLNA 设备")
+
+
+_DEVLIST_AT = 0.0
+_DEVLIST = []
+
+
+def devices_payload(force=False, timeout=4.0):
+    """扫描到的可投放设备清单（10 秒内复用，避免每次开面板都干等 SSDP）"""
+    global _DEVLIST_AT, _DEVLIST
+    if force or not _DEVLIST or time.time() - _DEVLIST_AT > 10:
+        _DEVLIST = ssdp_find(timeout)
+        _DEVLIST_AT = time.time()
+    cur = {"ip": DEV.get("ip") or "", "name": DEV.get("name") or "", "model": DEV.get("model") or ""}
+    out, seen = [], set()
+    for d in _DEVLIST:
+        out.append({"ip": d["ip"], "name": d["name"], "model": d["model"],
+                    "avt": bool(d.get("avt")), "cur": bool(cur["ip"]) and d["ip"] == cur["ip"]})
+        seen.add(d["ip"])
+    if cur["ip"] and cur["ip"] not in seen:      # 当前这台这次没应答也列出来，否则用户以为丢了
+        out.insert(0, {"ip": cur["ip"], "name": cur["name"], "model": cur["model"],
+                       "avt": bool(DEV.get("avt")), "cur": True, "stale": True})
+    return {"ok": True, "cur": cur, "list": out}
 
 
 def soap(action, body="", sid="AVTransport", to=8):
     ip = discover()
     mt = "urn:schemas-upnp-org:service:%s:1" % sid
+    url = DEV.get("avt") if sid == "AVTransport" else (
+        DEV.get("rcv") if sid == "RenderingControl" else "")
+    if not url:                             # 老配置没存控制地址：按小米音箱的老路径兜底
+        url = "http://%s:9999/%s/control" % (ip, sid)
     xml = ('<?xml version="1.0"?><s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
            'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%s xmlns:u="%s">%s</u:%s>'
            '</s:Body></s:Envelope>' % (action, mt, body, action))
-    req = urllib.request.Request("http://%s:9999/%s/control" % (ip, sid), data=xml.encode("utf-8"),
+    req = urllib.request.Request(url, data=xml.encode("utf-8"),
                                  headers={"Content-Type": 'text/xml; charset="utf-8"',
                                           "SOAPAction": '"%s#%s"' % (mt, action)})
     try:
@@ -1790,6 +1865,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "devip": DEV.get("ip") or "",
             "devname": (DEV.get("name") or "").strip(),
             "devmodel": (DEV.get("model") or "").strip(),
+            "devctl": bool(DEV.get("avt")),
             "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
@@ -1859,7 +1935,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)})
             return
         if p == "/api/device":
-            self._json({"cands": [{"ip": c[0], "name": c[1]} for c in ssdp_find(2.5)]})
+            self._json({"cands": [{"ip": c["ip"], "name": c["name"]} for c in ssdp_find(2.5)]})
+            return
+        if p == "/api/devices":
+            self._json(devices_payload(force=("fresh=1" in (self.path or ""))))
             return
         self.send_error(404)
 
@@ -2157,6 +2236,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for name in ("next", "prev", "pause", "resume", "stop"):
                 if p == "/api/" + name:
                     ENGINE.push(name); self._json({"ok": True}); return
+            if p == "/api/devices":          # 前端 api() 一律走 POST
+                self._json(devices_payload(force=("fresh=1" in (self.path or "")) or bool(body.get("fresh"))))
+                return
+            if p == "/api/device/use":
+                ip = (body.get("ip") or "").strip()
+                if not ip:
+                    self._json({"ok": False, "error": "没指定要切到哪台设备"}); return
+                d = next((x for x in _DEVLIST if x["ip"] == ip), None)
+                if d is None:
+                    try:
+                        d = next((x for x in ssdp_find(3.0) if x["ip"] == ip), None)
+                    except Exception:
+                        d = None
+                if d is None:
+                    self._json({"ok": False, "error": "这台设备现在没应答（关机、或在别的 WiFi）"}); return
+                old = DEV.get("ip")
+                same = bool(old) and old == ip
+                if old and not same:         # 先把老设备停掉，免得两边同时出声
+                    try:
+                        soap("Stop", "<InstanceID>0</InstanceID>", to=3)
+                    except Exception:
+                        pass
+                with LOCK:
+                    _use_device(d)
+                    if not same:             # 换了输出：当前这首在旧设备上的状态作废
+                        ENG["playing"] = False
+                        ENG["paused"] = False
+                        ENG["cur"] = None
+                        ENG["cur_dur"] = 0
+                        ENG["cur_pos"] = "0:00"
+                    ENG["msg"] = "已切换到 " + (DEV["name"] or ip)
+                probe, err = True, ""
+                try:                          # 探测只是提示，设备不支持也算切成功
+                    soap("GetTransportInfo", "<InstanceID>0</InstanceID>", to=4)
+                except Exception as e:
+                    probe, err = False, str(e)[:90]
+                save()
+                self._json({"ok": True, "probe": probe, "error": err,
+                            "device": DEV["name"], "ip": DEV["ip"]}); return
             if p == "/api/find":
                 discover(force=True)
                 self._json({"ok": True, "device": DEV["name"], "ip": DEV["ip"]}); return
@@ -2466,6 +2584,17 @@ li .ckbox.on b{color:#8c1f28;border-color:#8c1f28;background:#fdf1ec}
 header .sub{line-height:1.42}
 header .sub .d1{display:block;font-size:12.5px;color:#5f5341}
 header .sub .d1 b{color:#3d352a;font-weight:700}
+header .sub .d1 .devchip{color:#8c1f28;border-bottom:1px dashed #c9a98a;cursor:pointer}
+header .sub .d1 .devsw{font-size:10.5px;color:#a89c86;margin-left:5px}
+/* 投放设备面板 */
+.devrow{display:flex;align-items:center;gap:8px;padding:11px 12px;border:1px solid #ece3d2;
+ border-radius:11px;background:#fffdf8;margin-bottom:7px}
+.devrow.on{border-color:#8c1f28;background:#fdf3ee}
+.devrow .dl{flex:1;min-width:0}
+.devrow .dn{font-size:13.5px;color:#3d352a;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.devrow .di{font-size:10.5px;color:#a89c86;margin-top:1px;font-variant-numeric:tabular-nums}
+.devrow .dtag{font-size:10.5px;color:#8c1f28;border:1px solid #e2c3b8;border-radius:6px;padding:2px 6px;white-space:nowrap}
+.devrow .dtag.off{color:#a89c86;border-color:#e3dccc}
 header .sub .d2{display:block;font-size:10.5px;color:#a89c86;margin-top:1px;
  font-variant-numeric:tabular-nums}
 .lyrhead{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap}
@@ -2561,7 +2690,7 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   </div>
   <div class="row">
     <button class="btn ghost mini" style="flex:1" onclick="loginui()">B站 登录（扫码/粘贴）</button>
-    <button class="btn ghost mini" onclick="finddev()">找设备</button>
+    <button class="btn ghost mini" onclick="devPop()">切换设备</button>
   </div>
   <div class="msg" id="msg"></div>
   <div class="tip" id="logintip"></div>
@@ -2614,6 +2743,15 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
   <div class="row"><button class="btn ghost" style="flex:1" id="trashbtn" onclick="trashView()">回收站</button></div>
 </div>
 
+</div>
+<div class="sheet hide" id="devsheet" onclick="if(event.target===this)devClose()">
+  <div class="panel">
+    <div class="ph"><b>投放设备</b><button onclick="devClose()">关闭</button></div>
+    <div class="tip" id="devtip" style="margin-bottom:8px">扫描中…</div>
+    <div id="devlist"></div>
+    <div class="row"><button class="btn ghost" style="flex:1" onclick="devScan(true)">重新扫描</button></div>
+    <div class="tip">电视盒 / 电视要先打开「投屏 · DLNA · 多屏互动」，并且和这台机器同一个 WiFi 才能扫到。切过去会把原来那台停掉。</div>
+  </div>
 </div>
 <div class="sheet hide" id="sheet" onclick="if(event.target===this)sheetClose()">
   <div class="panel">
@@ -2812,7 +2950,36 @@ function attachSwipe(li,k,it){
   li.addEventListener('pointerup',end);
   li.addEventListener('pointercancel',end);
 }
-function finddev(){api('/api/find').then(r=>{alert(r.ok?('找到：'+r.device+' '+r.ip):'没找到');load()})}
+/* ---- 投放设备切换（顶部「设备 xxxx 切换 ▾」或「切换设备」按钮）---- */
+function devPop(){const d=document.getElementById('devsheet');if(!d)return;d.classList.remove('hide');devScan(false)}
+function devClose(){const d=document.getElementById('devsheet');if(d)d.classList.add('hide')}
+function devScan(fresh){
+  const tip=document.getElementById('devtip'), box=document.getElementById('devlist');
+  tip.textContent='扫描局域网里的投放设备…'; if(fresh)box.innerHTML='';
+  api('/api/devices'+(fresh?'?fresh=1':'')).then(r=>{
+    const list=(r&&r.list)||[];
+    if(!list.length){tip.textContent='没扫到设备：确认电视/音箱和本机在同一 WiFi，且已打开投屏/DLNA';box.innerHTML='';return}
+    tip.textContent='点一台切过去（当前：'+((r.cur&&r.cur.name)||'未连接')+'）';
+    box.innerHTML=list.map(d=>{
+      const tag=d.cur?'<span class="dtag">当前</span>'
+        :(d.stale?'<span class="dtag off">失联</span>':(d.avt?'':'<span class="dtag off">无控制</span>'));
+      return '<div class="devrow'+(d.cur?' on':'')+'" onclick="devUse(\''+d.ip+'\')">'
+        +'<div class="dl"><div class="dn">'+(d.model?d.model+' ':'')+d.name+'</div>'
+        +'<div class="di">'+d.ip+'</div></div>'+tag+'</div>'
+    }).join('')
+  }).catch(()=>{tip.textContent='扫描失败：网络错误'})
+}
+function devUse(ip){
+  const tip=document.getElementById('devtip');
+  tip.textContent='正在切换…';
+  api('/api/device/use',{ip:ip}).then(r=>{
+    if(!r||!r.ok){tip.textContent=(r&&r.error)||'切换失败';return}
+    tip.textContent=r.probe?('已切到 '+(r.device||ip))
+      :('已切到 '+(r.device||ip)+'，但设备没应答这个控制接口（放一首试试）');
+    load();
+    setTimeout(devClose, r.probe?900:2200);
+  }).catch(()=>{tip.textContent='切换失败：网络错误'})
+}
 function play(i){api('/api/play',{index:i}).then(load)}
 function pasteLogin(){
   const el=document.getElementById('ckin'), v=el.value.trim();
@@ -2832,8 +2999,9 @@ function render(){
   if(SWIPING)return;            // 手指正在滑动时不要重建 DOM
   const nm=S.devname||S.device||'未连接';
   document.getElementById('dev').innerHTML=
-    '<span class="d1">设备 <b>'+(S.devmodel?S.devmodel+' ':'')+nm+'</b></span>'
-    +'<span class="d2">本机 '+(S.host||'—')+'　·　音箱 '+(S.devip||'—')+'</span>';
+    '<span class="d1">设备 <b class="devchip" onclick="devPop()">'+(S.devmodel?S.devmodel+' ':'')+nm
+      +'</b><span class="devsw">切换 ▾</span></span>'
+    +'<span class="d2">本机 '+(S.host||'—')+'　·　设备 '+(S.devip||'—')+(S.devctl?'':'　（无控制地址）')+'</span>';
   const sl=S.sleep_left||0;
   document.getElementById('sleepleft').textContent=sl>0?('剩余 '+fm(sl)):'';
   const c=S.cur;
@@ -3338,6 +3506,7 @@ def main():
         sleep_main(fd)
         return
     load(); _load_dev()
+    _fill_devctl()                       # 老配置只有 ip/name：启动补一次控制地址
     global ENGINE, SRV_SOCK
     ENGINE = Engine(); ENGINE.start()
     try:
