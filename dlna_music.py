@@ -848,6 +848,76 @@ def _norm_name(s):
     return re.sub(r"[\s\-_·、,，.。!！?？()（）\[\]【】'\"“”]", "", (s or "").lower())
 
 
+_QQ_CACHE = {}
+
+
+def qq_search_songs(q, limit=6):
+    """QQ 音乐按歌名搜 -> [(歌名, 歌手, 秒)]（不用登录、基本不限流，主用这个）"""
+    key = (q, limit)
+    if key in _QQ_CACHE:
+        return _QQ_CACHE[key]
+    try:
+        url = ("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=%s&format=json&n=%d&p=1"
+               % (urllib.parse.quote(q), limit))
+        d = _http_json(url, timeout=10, headers={"Referer": "https://y.qq.com/"})
+    except Exception:
+        return []
+    out = []
+    for s in ((((d.get("data") or {}).get("song")) or {}).get("list") or []):
+        ar = "、".join(x.get("name", "") for x in (s.get("singer") or []) if x.get("name"))
+        out.append((s.get("songname") or "", ar, int(s.get("interval") or 0)))
+    _QQ_CACHE[key] = out
+    return out
+
+
+def _best_from(name, dur, songs):
+    """把 name 当歌名跟候选列表比。排序优先级：名称完全相等 > 候选名含查询名 > 查询名含候选名；
+    同级里面选时长最接近的，再不行看搜索排名（QQ 的排名就是相关度）。
+    返回 (歌手, 置信分)，分越小越可信，找不到返回 ("", 大数)。"""
+    nn = _norm_name(name)
+    if not nn:
+        return "", 1e9
+    best = None
+    for idx, (cname, car, cdur) in enumerate(songs):
+        if not car:
+            continue
+        cn = _norm_name(cname)
+        if cn == nn:
+            tier = 0
+        elif len(nn) >= 2 and nn in cn:
+            tier = 1
+        elif len(cn) >= 3 and cn in nn:
+            tier = 2
+        else:
+            continue
+        d = abs(cdur - dur) if (dur and cdur) else 0
+        if dur and cdur:
+            if d > 150:
+                continue
+            if tier == 0 and len(nn) == 1 and d > 10:   # 单字歌名（满/痒/默）要求更严
+                continue
+        key = (tier, d, idx, len(cn))
+        if best is None or key < best[0]:
+            best = (key, car)
+    if best is None:
+        return "", 1e9
+    k = best[0]
+    return best[1], k[0] * 10000 + min(k[1], 999) * 10 + min(k[2], 9)
+
+
+def _ne_best(name, dur=0):
+    return _best_from(name, dur, ne_search_songs(name))
+
+
+def _search_artist(name, dur=0):
+    """单段歌名找歌手：QQ 优先，查不到再网易云"""
+    for srch in (qq_search_songs, ne_search_songs):
+        ar, sc = _best_from(name, dur, srch(name))
+        if ar:
+            return ar
+    return ""
+
+
 _BAD_ART = re.compile(r"(www\.|\.com|\.cn\b|https?://|公众号|微信|QQ群|群号|抖音号|快手号|关注|订阅|下载|app)", re.I)
 
 
@@ -861,6 +931,15 @@ def _artist_ok(a):
     if not re.search(r"[A-Za-z\u4e00-\u9fa5]", a):
         return False
     return True
+
+
+def _clean_artist(a):
+    """去掉歌手名前面的序号前缀（「0004.张玮伽」-> 「张玮伽」），别误伤 3 Doors Down 这种"""
+    a = (a or "").strip()
+    m = re.match(r"^\d{1,4}[.、,]\s*(.+)$", a)
+    if m and re.search(r"[A-Za-z\u4e00-\u9fa5]", m.group(1)):
+        return m.group(1).strip()
+    return a
 
 
 def _artist_offline(title):
@@ -882,38 +961,9 @@ def _artist_offline(title):
     return ""
 
 
-def _ne_best(name, dur=0):
-    """把 name 当歌名去网易云搜，返回 (歌手, 置信分)；分越小越可信，找不到返回 ("", 大数)。
-    同名最信，其次「候选名包含查询名」，再次「查询名包含候选名」；时长差大的一律不要。"""
-    nn = _norm_name(name)
-    if len(nn) < 2:
-        return "", 1e9
-    best, sc = "", 1e9
-    for cname, car, cdur in ne_search_songs(name):
-        if not car:
-            continue
-        cn = _norm_name(cname)
-        if cn == nn:
-            pen = 0
-        elif nn in cn:
-            pen = 20
-        elif cn in nn and len(cn) >= 3:
-            pen = 25
-        else:
-            continue
-        if dur and cdur:
-            d = abs(cdur - dur)
-            if d > 150:                     # 差太远多半是另一首（现场/剪辑版除外）
-                continue
-            pen += d
-        if pen < sc:
-            best, sc = car, pen
-    return best, sc
-
-
 def _pick_artist(title, dur=0):
-    """取歌手：先按标题格式本地解析（快、准），解析不出的再让网易云判哪段是歌名。"""
-    ar = _pick_artist_raw(title, dur)
+    """取歌手：先按标题格式本地解析（快、准），解析不出的再让 QQ 音乐/网易云判哪段是歌名。"""
+    ar = _clean_artist(_pick_artist_raw(title, dur))
     return ar if _artist_ok(ar) else ""
 
 
@@ -930,15 +980,16 @@ def _pick_artist_raw(title, dur=0):
             a, b = core.split(sep, 1)
             break
     if not (a.strip() and b.strip()):
-        return _ne_best(core, dur)[0]
-    ar_a, sc_a = _ne_best(a, dur)        # a 是歌名 -> b 就是歌手
-    ar_b, sc_b = _ne_best(b, dur)        # b 是歌名 -> a 就是歌手
-    if sc_a < 1e9 and sc_b < 1e9:
-        return (b.strip() or ar_a) if sc_a <= sc_b else (a.strip() or ar_b)
-    if sc_a < 1e9:
-        return b.strip() or ar_a
-    if sc_b < 1e9:
-        return a.strip() or ar_b
+        return _search_artist(core, dur)
+    for srch in (qq_search_songs, ne_search_songs):
+        ar_a, sc_a = _best_from(a, dur, srch(a))     # a 是歌名 -> b 就是歌手
+        ar_b, sc_b = _best_from(b, dur, srch(b))     # b 是歌名 -> a 就是歌手
+        if sc_a < 1e9 and sc_b < 1e9:
+            return (b.strip() or ar_a) if sc_a <= sc_b else (a.strip() or ar_b)
+        if sc_a < 1e9:
+            return b.strip() or ar_a
+        if sc_b < 1e9:
+            return a.strip() or ar_b
     return ""
 
 
@@ -969,34 +1020,31 @@ def backfill_artists(force=False):
             found += 1
     ENG["bf"] = {"done": total, "total": total, "found": found, "running": True}
     save()
-    # 第二遍：只处理还没歌手的，先翻歌词缓存，仍没有的联网查（限速，遇 405 自动停一会儿）
+    # 第二遍：只处理还没歌手的，先联网查（QQ 音乐为主），联网也没结果才翻歌词缓存兜底
     skipped = 0
     for it in items:
         if it.get("artist"):
             continue
-        nm = _split_title(it.get("title") or "")[0]
-        if nm:
-            for v in lyr.values():
-                if (isinstance(v, dict) and v.get("artist") and _artist_ok(v["artist"])
-                        and _norm_name(v.get("name")) == _norm_name(nm)):
-                    it["artist"] = v["artist"]
-                    break
         if not it.get("artist"):
-            if time.time() < _NE_BLOCK_UNTIL[0]:        # 网易云限流中：这轮先放过
-                skipped += 1
-                continue
             try:
                 it["artist"] = _pick_artist(it.get("title") or "", it.get("dur") or 0)
             except Exception:
                 pass
+        if not it.get("artist"):
+            nm = _split_title(it.get("title") or "")[0]
+            if nm:
+                for v in lyr.values():
+                    if (isinstance(v, dict) and v.get("artist") and _artist_ok(v["artist"])
+                            and _norm_name(v.get("name")) == _norm_name(nm)):
+                        it["artist"] = _clean_artist(v["artist"])
+                        break
         if it.get("artist"):
             found += 1
         ENG["bf"] = {"done": total, "total": total, "found": found, "running": True}
-        time.sleep(1.2)                 # 网易云对这个接口很敏感
+        time.sleep(0.3)
     ENG["bf"] = {"done": total, "total": total, "found": found, "running": False,
                  "skipped": skipped}
-    ENG["msg"] = ("歌手名已补：%d / %d 首" % (found, total)
-                  + ("（%d 首被网易云限流跳过，过一会儿再点一次补齐即可）" % skipped if skipped else ""))
+    ENG["msg"] = "歌手名已补：%d / %d 首" % (found, total)
     save()
 
 
