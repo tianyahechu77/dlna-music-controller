@@ -815,6 +815,191 @@ def _split_title(raw):
     return t.strip(), ""
 
 
+# ------------------------------------------------ 歌手名（标题解析 / 网易云兜底）
+_NESEARCH_CACHE = {}
+_NE_BLOCK_UNTIL = [0.0]          # 网易云 405 限流后暂停联网，直到这个时间点
+
+
+def ne_search_songs(q, limit=6):
+    """网易云按歌名搜 -> [(歌名, 歌手, 秒)]（同一关键词只查一次）"""
+    key = (q, limit)
+    if key in _NESEARCH_CACHE:
+        return _NESEARCH_CACHE[key]
+    if time.time() < _NE_BLOCK_UNTIL[0]:
+        return []
+    try:
+        url = ("https://music.163.com/api/search/get/web?s=%s&type=1&limit=%d"
+               % (urllib.parse.quote(q), limit))
+        d = _http_json(url, timeout=10, headers={"Referer": "https://music.163.com/"})
+    except Exception:
+        return []
+    if d.get("code") == 405:                 # 操作频繁：歇 90 秒再联网
+        _NE_BLOCK_UNTIL[0] = time.time() + 90
+        return []
+    out = []
+    for s in ((d.get("result") or {}).get("songs") or []):
+        ar = "、".join(a.get("name", "") for a in (s.get("artists") or []) if a.get("name"))
+        out.append((s.get("name") or "", ar, int((s.get("duration") or 0) / 1000)))
+    _NESEARCH_CACHE[key] = out
+    return out
+
+
+def _norm_name(s):
+    return re.sub(r"[\s\-_·、,，.。!！?？()（）\[\]【】'\"“”]", "", (s or "").lower())
+
+
+_BAD_ART = re.compile(r"(www\.|\.com|\.cn\b|https?://|公众号|微信|QQ群|群号|抖音号|快手号|关注|订阅|下载|app)", re.I)
+
+
+def _artist_ok(a):
+    """歌手名合法性检查：挡掉网址/公众号/整段文案这类垃圾"""
+    a = (a or "").strip()
+    if not a or len(a) > 24:
+        return False
+    if _BAD_ART.search(a):
+        return False
+    if not re.search(r"[A-Za-z\u4e00-\u9fa5]", a):
+        return False
+    return True
+
+
+def _artist_offline(title):
+    """不联网按标题取歌手。两种常见命名：
+    「79.79 王力宏 - 奇遇的起点」是"序号 歌手 - 歌名"（序号带小数点）；
+    「47发如雪 - 周杰伦」是"序号歌名 - 歌手"。"""
+    t = (title or "").strip()
+    m = re.match(r"^\s*\d+\.\d+\s+(.+?)\s+[-－–—|]\s+(.+)$", t)
+    if m:
+        cand = m.group(1).strip()
+        return cand if _artist_ok(cand) else ""
+    core = re.sub(r"^[\s\d０-９.、,]+", "", t).strip()
+    for sep in (" - ", "－", "–", "—", "|"):
+        if sep in core:
+            a, b = core.split(sep, 1)
+            if a.strip() and b.strip():
+                cand = b.strip()
+                return cand if _artist_ok(cand) else ""
+    return ""
+
+
+def _ne_best(name, dur=0):
+    """把 name 当歌名去网易云搜，返回 (歌手, 置信分)；分越小越可信，找不到返回 ("", 大数)。
+    同名最信，其次「候选名包含查询名」，再次「查询名包含候选名」；时长差大的一律不要。"""
+    nn = _norm_name(name)
+    if len(nn) < 2:
+        return "", 1e9
+    best, sc = "", 1e9
+    for cname, car, cdur in ne_search_songs(name):
+        if not car:
+            continue
+        cn = _norm_name(cname)
+        if cn == nn:
+            pen = 0
+        elif nn in cn:
+            pen = 20
+        elif cn in nn and len(cn) >= 3:
+            pen = 25
+        else:
+            continue
+        if dur and cdur:
+            d = abs(cdur - dur)
+            if d > 150:                     # 差太远多半是另一首（现场/剪辑版除外）
+                continue
+            pen += d
+        if pen < sc:
+            best, sc = car, pen
+    return best, sc
+
+
+def _pick_artist(title, dur=0):
+    """取歌手：先按标题格式本地解析（快、准），解析不出的再让网易云判哪段是歌名。"""
+    ar = _pick_artist_raw(title, dur)
+    return ar if _artist_ok(ar) else ""
+
+
+def _pick_artist_raw(title, dur=0):
+    off = _artist_offline(title)
+    if off:
+        return off
+    core = re.sub(r"^[\s\d０-９.、,]+", "", (title or "")).strip()
+    if not core:
+        return ""
+    a = b = ""
+    for sep in (" - ", "－", "–", "—", "|"):
+        if sep in core:
+            a, b = core.split(sep, 1)
+            break
+    if not (a.strip() and b.strip()):
+        return _ne_best(core, dur)[0]
+    ar_a, sc_a = _ne_best(a, dur)        # a 是歌名 -> b 就是歌手
+    ar_b, sc_b = _ne_best(b, dur)        # b 是歌名 -> a 就是歌手
+    if sc_a < 1e9 and sc_b < 1e9:
+        return (b.strip() or ar_a) if sc_a <= sc_b else (a.strip() or ar_b)
+    if sc_a < 1e9:
+        return b.strip() or ar_a
+    if sc_b < 1e9:
+        return a.strip() or ar_b
+    return ""
+
+
+def _item_artist(it):
+    """取一首歌的歌手：已有字段 > 标题「 - 」后段"""
+    return (it.get("artist") or "").strip() or _split_title(it.get("title") or "")[1]
+
+
+def backfill_artists(force=False):
+    """给缺歌手的歌补 artist：先全量按标题本地解析（秒级），剩下的再联网查。
+    force=True 时清空重算（换过判定逻辑后用）"""
+    lyr = _lyric_load()
+    with LOCK:
+        items = [x for ln in ("queue", "favs") for x in ENG[ln]]
+        if force:
+            for it in items:
+                it.pop("artist", None)
+    total = len(items)
+    done = found = 0
+    ENG["bf"] = {"done": 0, "total": total, "found": 0, "running": True}
+    # 第一遍：纯本地，立刻完成（已有但不像人名的先清掉重算）
+    for it in items:
+        if it.get("artist") and not _artist_ok(it["artist"]):
+            it.pop("artist", None)
+        if not it.get("artist"):
+            it["artist"] = _artist_offline(it.get("title") or "")
+        if it.get("artist"):
+            found += 1
+    ENG["bf"] = {"done": total, "total": total, "found": found, "running": True}
+    save()
+    # 第二遍：只处理还没歌手的，先翻歌词缓存，仍没有的联网查（限速，遇 405 自动停一会儿）
+    skipped = 0
+    for it in items:
+        if it.get("artist"):
+            continue
+        nm = _split_title(it.get("title") or "")[0]
+        if nm:
+            for v in lyr.values():
+                if (isinstance(v, dict) and v.get("artist") and _artist_ok(v["artist"])
+                        and _norm_name(v.get("name")) == _norm_name(nm)):
+                    it["artist"] = v["artist"]
+                    break
+        if not it.get("artist"):
+            if time.time() < _NE_BLOCK_UNTIL[0]:        # 网易云限流中：这轮先放过
+                skipped += 1
+                continue
+            try:
+                it["artist"] = _pick_artist(it.get("title") or "", it.get("dur") or 0)
+            except Exception:
+                pass
+        if it.get("artist"):
+            found += 1
+        ENG["bf"] = {"done": total, "total": total, "found": found, "running": True}
+        time.sleep(1.2)                 # 网易云对这个接口很敏感
+    ENG["bf"] = {"done": total, "total": total, "found": found, "running": False,
+                 "skipped": skipped}
+    ENG["msg"] = ("歌手名已补：%d / %d 首" % (found, total)
+                  + ("（%d 首被网易云限流跳过，过一会儿再点一次补齐即可）" % skipped if skipped else ""))
+    save()
+
+
 def _lrc_parse(text):
     """LRC / 纯文本 -> [[秒, 行]]"""
     out = []
@@ -1866,6 +2051,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "devname": (DEV.get("name") or "").strip(),
             "devmodel": (DEV.get("model") or "").strip(),
             "devctl": bool(DEV.get("avt")),
+            "bf": ENG.get("bf") or {},
             "sleep_left": max(0, int(ENG.get("sleep_until", 0) - time.time())) if ENG.get("sleep_until") else 0,
             "sleep_min": ENG.get("sleep_min", 0),
             "volume": ENG["volume"], "logged": logged_in(), "uname": ENG["uname"],
@@ -2236,6 +2422,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for name in ("next", "prev", "pause", "resume", "stop"):
                 if p == "/api/" + name:
                     ENGINE.push(name); self._json({"ok": True}); return
+            if p == "/api/artist/backfill":
+                if (ENG.get("bf") or {}).get("running"):
+                    self._json({"ok": True, "running": True}); return
+                force = bool(body.get("force"))
+                threading.Thread(target=backfill_artists, kwargs={"force": force}, daemon=True).start()
+                self._json({"ok": True, "started": True, "force": force}); return
             if p == "/api/devices":          # 前端 api() 一律走 POST
                 self._json(devices_payload(force=("fresh=1" in (self.path or "")) or bool(body.get("fresh"))))
                 return
@@ -2306,7 +2498,8 @@ def add_from_text(text, target="queue"):
             bucket = ENG["favs"] if target == "favs" else ENG["queue"]
             base = int(time.time() * 1000) % 900000000
             bucket.append({"id": base + len(bucket), "src": "dy", "vid": vid, "url": mp4,
-                           "bvid": "", "cid": 0, "title": title, "dur": dur})
+                           "bvid": "", "cid": 0, "title": title, "dur": dur,
+                           "artist": _pick_artist(title, dur)})
             if target != "favs" and ENG["index"] < 0:
                 ENG["index"] = 0
             total = len(bucket)
@@ -2321,7 +2514,8 @@ def add_from_text(text, target="queue"):
             bucket = ENG["favs"] if target == "favs" else ENG["queue"]
             base = int(time.time() * 1000) % 900000000
             bucket.append({"id": base + len(bucket), "src": "site", "url": val,
-                           "bvid": "", "cid": 0, "title": title, "dur": dur})
+                           "bvid": "", "cid": 0, "title": title, "dur": dur,
+                           "artist": _pick_artist(title, dur)})
             if target != "favs" and ENG["index"] < 0:
                 ENG["index"] = 0
             total = len(bucket)
@@ -2334,7 +2528,8 @@ def add_from_text(text, target="queue"):
             base = int(time.time() * 1000) % 900000000
             name = urllib.parse.unquote(val.rsplit("/", 1)[-1].split("?")[0]) or "直链音频"
             bucket.append({"id": base + len(bucket), "src": "url", "url": val,
-                           "bvid": "", "cid": 0, "title": name, "dur": 0})
+                           "bvid": "", "cid": 0, "title": name, "dur": 0,
+                           "artist": _split_title(name)[1]})
             if target != "favs" and ENG["index"] < 0:
                 ENG["index"] = 0
             total = len(bucket)
@@ -2362,7 +2557,8 @@ def add_from_text(text, target="queue"):
                     continue
                 bucket.append({"id": base + added + len(bucket), "src": "url", "netid": str(sid),
                                "url": "https://music.163.com/song/media/outer/url?id=%s.mp3" % sid,
-                               "bvid": "", "cid": 0, "title": title, "dur": int(dur or 0)})
+                               "bvid": "", "cid": 0, "title": title, "dur": int(dur or 0),
+                               "artist": _split_title(title)[1] or alb})
                 added += 1
             if target != "favs" and added and ENG["index"] < 0:
                 ENG["index"] = 0
@@ -2388,9 +2584,12 @@ def add_from_text(text, target="queue"):
             title = pg.get("part") or meta.get("title") or "未命名"
             if len(pages) == 1:
                 title = meta.get("title") or title
+            ar = _split_title(title)[1]
+            if not ar and len(pages) == 1:      # 单曲才联网查歌手，整张分P不逐首查
+                ar = _pick_artist(title, int(pg.get("duration") or 0))
             bucket.append({"id": base + added + len(bucket), "bvid": bv, "page": pg.get("page", 1),
                            "cid": pg.get("cid"), "title": title,
-                           "dur": int(pg.get("duration") or 0)})
+                           "dur": int(pg.get("duration") or 0), "artist": ar})
             added += 1
         if target != "favs" and added and ENG["index"] < 0:
             ENG["index"] = 0
@@ -2470,6 +2669,7 @@ li:last-child{border-bottom:0}
 li .no{width:20px;font-size:11px;color:var(--grey);text-align:center;flex:none}
 li.on .no{color:var(--red);font-weight:700}
 li .ti{flex:1;font-size:13.5px;line-height:1.32;word-break:break-all}
+li .ti .ar{display:block;font-size:11px;color:#a89c86;font-weight:400;font-style:normal;margin-top:2px}
 li.on .ti{color:var(--red);font-weight:600}
 li .du{font-size:11px;color:var(--grey);flex:none}
 li .ckbox{flex:none;width:26px;height:34px;display:flex;align-items:center;justify-content:center;
@@ -2803,6 +3003,12 @@ input[type=range]::-webkit-slider-thumb{width:14px;height:14px;border-width:1.5p
 </div>
 
 <div class="card">
+  <h2>歌手名 <span class="badge" id="arbadge"></span></h2>
+  <div class="row"><button class="btn ghost mini" style="flex:1" onclick="artBackfill()">补齐歌手名</button></div>
+  <div class="tip" id="artip">添加歌曲时会自动带上歌手：标题里「歌名 - 歌手」的直接取，没有的按歌名去网易云查。旧歌点一次补齐，几百首约一两分钟，跑的时候可以正常听歌。</div>
+</div>
+
+<div class="card">
   <h2>均衡器（调音） <span class="badge" id="eqbadge"></span></h2>
   <div class="modes" id="eqmodes">
     <button data-e="off">关闭</button>
@@ -3028,6 +3234,7 @@ function render(){
   modeLabel();
   pushShow();
   eqShow(S);
+  artShow();
   klShow();
   odShow();
   renderList();
@@ -3254,7 +3461,8 @@ function buildRow(it,n,k){
     '<div class="swl l '+sp.right.cls+'">'+sp.right.text+'</div>'+
     '<div class="swl r '+sp.left.cls+'">'+sp.left.text+'</div>'+
     '<div class="swc"><span class="ckbox'+(sel?' on':'')+'" data-a="ck"><b>'+(sel?'✓':'')+'</b></span>'+
-      '<span class="no">'+no+'</span><span class="ti">'+(it.title||'')+'</span>'+
+      '<span class="no">'+no+'</span><span class="ti">'+(it.title||'')
+        +((it.artist&&!(it.title||'').includes(it.artist))?'<i class="ar">'+it.artist+'</i>':'')+'</span>'+
       '<span class="du">'+fm(it.dur||0)+'</span><span class="op">'+ops+'</span></div>'+
     (TOAST.id===it.id&&Date.now()<TOAST.until
       ?'<div class="toast '+TOAST.cls+'">'+TOAST.text+'</div>':'');
@@ -3301,7 +3509,7 @@ function sortApply(by){
   const arr=arrOf(k).slice();
   if(arr.length<2)return;
   if(by==='title')arr.sort((a,b)=>_zh(_nameKey(a.title),_nameKey(b.title)));
-  else if(by==='artist')arr.sort((a,b)=>{const x=_artistOf(a.title),y=_artistOf(b.title);
+  else if(by==='artist')arr.sort((a,b)=>{const x=a.artist||_artistOf(a.title),y=b.artist||_artistOf(b.title);
     if(!x&&y)return 1; if(x&&!y)return -1; return _zh(x||'',y||'')||_zh(_nameKey(a.title),_nameKey(b.title))});
   else if(by==='dur')arr.sort((a,b)=>(a.dur||0)-(b.dur||0));
   else if(by==='dur_desc')arr.sort((a,b)=>(b.dur||0)-(a.dur||0));
@@ -3330,6 +3538,22 @@ function pushShow(){
 document.querySelectorAll('#pushmodes button').forEach(b=>{
   b.onclick=()=>api('/api/push',{push:b.dataset.p}).then(load)});
 
+function artShow(){
+  const b=S.bf||{}, bd=document.getElementById('arbadge'), t=document.getElementById('artip');
+  if(bd)bd.textContent=b.running?((b.done||0)+' / '+(b.total||0)+' 首'):(b.total?((b.found||0)+' / '+b.total+' 首'):'');
+  if(!t)return;
+  if(b.running)t.textContent='正在补：'+(b.done||0)+' / '+(b.total||0)+'（已认出 '+(b.found||0)+' 首）';
+  else if(b.total&&!b.running)t.textContent='上次：'+b.total+' 首里 '+(b.found||0)+' 首有歌手名'
+    +(b.skipped?('，'+b.skipped+' 首被网易云限流跳过，过一会儿再点一次「补齐歌手名」'):'；剩下的网易云也查不到，就先空着');
+}
+function artBackfill(){
+  const t=document.getElementById('artip');
+  if(t)t.textContent='正在启动（会重新判定所有歌，几分钟，跑的时候能正常听歌）…';
+  api('/api/artist/backfill',{force:true}).then(r=>{
+    if(t)t.textContent=r&&r.running?'已经在补了，等它跑完':(r.force?'开始重算全部歌手名，可以继续听歌':'开始补齐，可以继续听歌');
+    load();
+  }).catch(()=>{if(t)t.textContent='启动失败：网络错误'});
+}
 const EQN={off:'关闭',bass:'重低音',vocal:'人声',pop:'流行',custom:'自定义'};
 function eqShow(st){
   const e=(st&&st.eq)||S.eq||{preset:'off',bass:0,mid:0,treble:0};
